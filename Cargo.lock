@@ -767,6 +767,8 @@ dependencies = [
 name = "rci-core"
 version = "0.1.0"
 dependencies = [
+ "rci-hardware",
+ "rci-scheduler",
  "serde",
  "thiserror",
 ]
@@ -835,8 +837,12 @@ dependencies = [
 name = "rci-runtime"
 version = "0.1.0"
 dependencies = [
+ "approx",
  "rci-core",
+ "rci-kernels",
+ "rci-memory",
  "rci-tensor",
+ "serde",
 ]
 
 [[package]]

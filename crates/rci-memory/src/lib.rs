@@ -15,6 +15,7 @@ pub mod buffer;
 pub mod error;
 pub mod metrics;
 pub mod mmap;
+pub mod planner;
 pub mod workspace;
 
 pub use admission::{LoadEstimate, check_admission, estimate, system_available_bytes};
@@ -23,4 +24,5 @@ pub use buffer::{AlignedBuffer, MAX_ALIGNMENT, align_up, check_alignment};
 pub use error::MemoryError;
 pub use metrics::{MemoryMetrics, MemorySnapshot};
 pub use mmap::MappedFile;
+pub use planner::{MemoryPlan, MemoryPlanner, PlannedAllocation, PlannerError};
 pub use workspace::Workspace;

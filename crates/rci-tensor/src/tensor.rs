@@ -11,11 +11,24 @@ use crate::error::TensorError;
 use crate::view::{TensorView, TensorViewMut};
 
 /// Owned tensor: descriptor plus aligned storage.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct Tensor {
     desc: TensorDesc,
     buffer: Vec<u8>,
     offset: usize,
+}
+
+impl Clone for Tensor {
+    /// Clone by copying the data into a fresh aligned
+    /// allocation. A derived clone would copy the buffer
+    /// and its offset verbatim, but the offset is only
+    /// correct for the original allocation's base address —
+    /// a reallocated clone can land misaligned and then
+    /// fail view validation.
+    fn clone(&self) -> Self {
+        Self::from_bytes(self.desc.clone(), self.data().to_vec())
+            .expect("owned tensor always satisfies its own descriptor")
+    }
 }
 
 impl Tensor {

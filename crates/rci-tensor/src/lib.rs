@@ -24,6 +24,7 @@ pub mod desc;
 pub mod dtype;
 pub mod error;
 pub mod shape;
+pub mod store;
 pub mod tensor;
 pub mod view;
 
@@ -31,5 +32,6 @@ pub use desc::TensorDesc;
 pub use dtype::{DType, QuantBlock};
 pub use error::TensorError;
 pub use shape::{MAX_RANK, TensorLayout, TensorShape};
+pub use store::{TensorStore, TensorStoreError};
 pub use tensor::Tensor;
 pub use view::{TensorView, TensorViewMut};

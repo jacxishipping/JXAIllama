@@ -8,7 +8,13 @@ description = "Graph execution, sessions, execution plans."
 
 [dependencies]
 rci-core.workspace = true
+rci-kernels.workspace = true
+rci-memory.workspace = true
 rci-tensor.workspace = true
+serde.workspace = true
+
+[dev-dependencies]
+approx = "0.5"
 
 [lints]
 workspace = true

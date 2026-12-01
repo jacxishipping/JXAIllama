@@ -9,6 +9,8 @@ description = "Public API, configuration, errors."
 [dependencies]
 thiserror.workspace = true
 serde.workspace = true
+rci-hardware.workspace = true
+rci-scheduler.workspace = true
 
 [lints]
 workspace = true

@@ -170,3 +170,18 @@ fn view_mut_rejects_truncated_bytes() {
     let mut bytes = vec![0_u8; 4];
     assert!(TensorViewMut::new(desc, &mut bytes).is_err());
 }
+
+#[test]
+fn cloned_tensor_stays_aligned() {
+    // Regression: a derived Clone copied the buffer and its
+    // offset verbatim, but the offset only aligns the original
+    // allocation's base address, so a clone could fail view
+    // validation with Misaligned.
+    for _ in 0..32 {
+        let desc = f32_desc(&[3]);
+        let tensor = Tensor::zeros(desc).unwrap();
+        let mut cloned = tensor.clone();
+        assert_eq!(cloned.view().as_f32_slice().unwrap().len(), 3);
+        assert_eq!(cloned.view_mut().as_f32_mut_slice().unwrap().len(), 3);
+    }
+}
