@@ -34,6 +34,13 @@ fn kv_str(key: &str, value: &str) -> MetadataKv {
     }
 }
 
+fn kv_f32(key: &str, value: f32) -> MetadataKv {
+    MetadataKv {
+        key: key.to_string(),
+        value: MetadataValue::F32(value),
+    }
+}
+
 /// A complete synthetic llama GGUF file.
 fn llama_file() -> GgufFile {
     GgufFile {
@@ -45,7 +52,12 @@ fn llama_file() -> GgufFile {
             kv_u32("llama.block_count", 4),
             kv_u32("llama.feed_forward_length", 1024),
             kv_u32("llama.attention.head_count", 8),
+            kv_u32("llama.attention.head_count_kv", 2),
             kv_u32("llama.vocab_size", 32000),
+            kv_f32("llama.rope.freq_base", 10_000.0),
+            kv_f32("llama.attention.layer_norm_rms_epsilon", 1e-5),
+            kv_u32("tokenizer.ggml.bos_token_id", 1),
+            kv_u32("tokenizer.ggml.eos_token_id", 2),
         ],
         tensors: vec![
             tensor("token_embd.weight"),
@@ -69,7 +81,12 @@ fn llama_info() -> ModelInfo {
         block_count: Some(4),
         feed_forward_length: Some(1024),
         attention_head_count: Some(8),
+        attention_head_count_kv: Some(2),
         vocab_size: Some(32000),
+        rope_freq_base: Some(10_000.0),
+        layer_norm_rms_epsilon: Some(1e-5),
+        bos_token_id: Some(1),
+        eos_token_id: Some(2),
         tensor_count: 3,
         tensor_names: vec![
             "token_embd.weight".to_string(),
@@ -90,7 +107,12 @@ fn extracts_all_fields_from_llama_file() {
     assert_eq!(info.block_count, Some(4));
     assert_eq!(info.feed_forward_length, Some(1024));
     assert_eq!(info.attention_head_count, Some(8));
+    assert_eq!(info.attention_head_count_kv, Some(2));
     assert_eq!(info.vocab_size, Some(32000));
+    assert_eq!(info.rope_freq_base, Some(10_000.0));
+    assert_eq!(info.layer_norm_rms_epsilon, Some(1e-5));
+    assert_eq!(info.bos_token_id, Some(1));
+    assert_eq!(info.eos_token_id, Some(2));
     assert_eq!(info.tensor_count, 5);
     assert_eq!(
         info.tensor_names(),
@@ -122,7 +144,12 @@ fn absent_optional_keys_become_none() {
     assert_eq!(info.block_count, None);
     assert_eq!(info.feed_forward_length, None);
     assert_eq!(info.attention_head_count, None);
+    assert_eq!(info.attention_head_count_kv, None);
     assert_eq!(info.vocab_size, None);
+    assert_eq!(info.rope_freq_base, None);
+    assert_eq!(info.layer_norm_rms_epsilon, None);
+    assert_eq!(info.bos_token_id, None);
+    assert_eq!(info.eos_token_id, None);
     assert_eq!(info.tensor_count, 1);
 }
 
@@ -208,6 +235,71 @@ fn zero_or_absurd_dimensions_fail() {
             "message names the bad key: {message}"
         );
     }
+}
+
+#[test]
+fn vocab_size_derived_from_tokenizer_tokens_array() {
+    // The TinyLlama file has no `llama.vocab_size`; the
+    // vocabulary size comes from `tokenizer.ggml.tokens`.
+    let mut file = llama_file();
+    file.metadata.retain(|kv| kv.key != "llama.vocab_size");
+    file.metadata.push(MetadataKv {
+        key: "tokenizer.ggml.tokens".to_string(),
+        value: MetadataValue::Array(vec![
+            MetadataValue::String("a".to_string()),
+            MetadataValue::String("b".to_string()),
+            MetadataValue::String("c".to_string()),
+        ]),
+    });
+    let info = ModelMetadata::from_gguf(&file).unwrap();
+    assert_eq!(info.vocab_size, Some(3));
+}
+
+#[test]
+fn explicit_vocab_size_wins_over_tokens_array() {
+    let mut file = llama_file();
+    file.metadata.push(MetadataKv {
+        key: "tokenizer.ggml.tokens".to_string(),
+        value: MetadataValue::Array(vec![MetadataValue::String("a".to_string())]),
+    });
+    let info = ModelMetadata::from_gguf(&file).unwrap();
+    assert_eq!(info.vocab_size, Some(32000));
+}
+
+#[test]
+fn non_positive_epsilon_or_theta_fails() {
+    for (key, value) in [
+        ("llama.attention.layer_norm_rms_epsilon", 0.0),
+        ("llama.attention.layer_norm_rms_epsilon", -1e-5),
+        ("llama.rope.freq_base", 0.0),
+        ("llama.rope.freq_base", f32::NAN),
+    ] {
+        let mut file = llama_file();
+        for kv in &mut file.metadata {
+            if kv.key == key {
+                *kv = kv_f32(key, value);
+            }
+        }
+        let err = ModelMetadata::from_gguf(&file).unwrap_err();
+        assert!(
+            matches!(err, EngineError::InvalidConfig { .. }),
+            "{key}={value}"
+        );
+        assert!(err.to_string().contains(key), "{key}={value}");
+    }
+}
+
+#[test]
+fn zero_kv_head_count_fails() {
+    let mut file = llama_file();
+    for kv in &mut file.metadata {
+        if kv.key == "llama.attention.head_count_kv" {
+            *kv = kv_u32("llama.attention.head_count_kv", 0);
+        }
+    }
+    let err = ModelMetadata::from_gguf(&file).unwrap_err();
+    assert!(matches!(err, EngineError::InvalidConfig { .. }));
+    assert!(err.to_string().contains("head_count_kv"));
 }
 
 // --- Registry ----------------------------------------------------------------

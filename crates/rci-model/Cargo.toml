@@ -4,12 +4,17 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
-description = "Model metadata and architecture registry."
+description = "Model metadata, architecture registry, and Llama inference."
 
 [dependencies]
 rci-core.workspace = true
 rci-tensor.workspace = true
 rci-gguf.workspace = true
+rci-memory.workspace = true
+rci-quant.workspace = true
+rci-attention.workspace = true
+rci-kernels.workspace = true
+rci-tokenizer.workspace = true
 
 [lints]
 workspace = true

@@ -2,9 +2,13 @@
 //!
 //! M1, slice 4. Defines the [`Tokenizer`] trait and
 //! [`TokenizerInfo`], plus [`NullTokenizer`], a test-only
-//! byte-identity implementation. No real tokenizer format is
-//! chosen yet (M2/M7).
+//! byte-identity implementation. M2, slice 4 adds
+//! [`LlamaTokenizer`], a real Llama (SentencePiece BPE)
+//! tokenizer built from a GGUF file's own tokenizer
+//! metadata.
 
+pub mod llama;
 pub mod tokenizer;
 
+pub use llama::LlamaTokenizer;
 pub use tokenizer::{NullTokenizer, Tokenizer, TokenizerInfo};

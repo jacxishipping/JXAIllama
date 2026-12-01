@@ -8,6 +8,7 @@ description = "Tokenizer metadata and tokenization."
 
 [dependencies]
 rci-core.workspace = true
+rci-gguf.workspace = true
 
 [lints]
 workspace = true

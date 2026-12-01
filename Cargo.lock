@@ -746,6 +746,7 @@ dependencies = [
 name = "rci-attention"
 version = "0.1.0"
 dependencies = [
+ "rci-core",
  "rci-kernels",
  "rci-tensor",
 ]
@@ -819,9 +820,14 @@ dependencies = [
 name = "rci-model"
 version = "0.1.0"
 dependencies = [
+ "rci-attention",
  "rci-core",
  "rci-gguf",
+ "rci-kernels",
+ "rci-memory",
+ "rci-quant",
  "rci-tensor",
+ "rci-tokenizer",
 ]
 
 [[package]]
@@ -830,7 +836,9 @@ version = "0.1.0"
 dependencies = [
  "bytemuck",
  "half",
+ "rci-kernels",
  "rci-tensor",
+ "thiserror",
 ]
 
 [[package]]
@@ -869,6 +877,7 @@ name = "rci-tokenizer"
 version = "0.1.0"
 dependencies = [
  "rci-core",
+ "rci-gguf",
 ]
 
 [[package]]

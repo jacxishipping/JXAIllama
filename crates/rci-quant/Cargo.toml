@@ -10,6 +10,10 @@ description = "Quantization formats, block decoding, conversion."
 rci-tensor.workspace = true
 half.workspace = true
 bytemuck.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+rci-kernels.workspace = true
 
 [lints]
 workspace = true

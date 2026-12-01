@@ -156,6 +156,12 @@ impl ArchitectureEntry {
 /// Whether the metadata key is present on `info`, by the
 /// key-to-field mapping. Keys `ModelInfo` does not track are
 /// never present.
+///
+/// Note: this registry entry stays minimal by design (M1):
+/// it checks only that a `llama` file is classifiable. The
+/// full TinyLlama tensor inventory and dimension validation
+/// for loading a model lives in [`crate::llama::validate_llama_model`],
+/// which runs on top of this registry check.
 fn metadata_key_present(info: &ModelInfo, key: &str) -> bool {
     match key {
         "general.architecture" => !info.architecture.is_empty(),
@@ -164,7 +170,12 @@ fn metadata_key_present(info: &ModelInfo, key: &str) -> bool {
         "llama.block_count" => info.block_count.is_some(),
         "llama.feed_forward_length" => info.feed_forward_length.is_some(),
         "llama.attention.head_count" => info.attention_head_count.is_some(),
+        "llama.attention.head_count_kv" => info.attention_head_count_kv.is_some(),
         "llama.vocab_size" => info.vocab_size.is_some(),
+        "llama.rope.freq_base" => info.rope_freq_base.is_some(),
+        "llama.attention.layer_norm_rms_epsilon" => info.layer_norm_rms_epsilon.is_some(),
+        "tokenizer.ggml.bos_token_id" => info.bos_token_id.is_some(),
+        "tokenizer.ggml.eos_token_id" => info.eos_token_id.is_some(),
         _ => false,
     }
 }
