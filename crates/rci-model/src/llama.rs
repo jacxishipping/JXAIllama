@@ -43,6 +43,18 @@
 //! forward step that fails part-way through a prefill leaves
 //! the session partially advanced; reset before reusing it.
 //!
+//! M3 Slice 3 — SIMD wiring: the forward pass runs RMSNorm
+//! through the `rci-kernels` registry
+//! ([`rci_kernels::Registry::rmsnorm`], AVX2 on this machine)
+//! and every GEMV through [`rci_quant::quantized_gemv`]
+//! (AVX2 Q8_0 on this machine). The scalar paths remain the
+//! correctness oracles, and the dispatched kernels are
+//! deterministic for a given machine — but SIMD reorders
+//! accumulation, so logits may differ from an M2 scalar run
+//! within the M3 tolerance (≤ 1e-4 relative). Two fresh
+//! sessions on the same machine still produce bitwise-identical
+//! logits, because they take the same dispatched path.
+//!
 //! No `unsafe` code in this module. No `Engine::load_model`
 //! is added here: that abstraction is deferred to M9 (see
 //! `docs/M2_PLAN.md`).
@@ -53,7 +65,7 @@ use std::path::Path;
 use rci_attention::{KvCache, apply_rope, attend};
 use rci_core::{EngineError, InferenceError};
 use rci_gguf::{GgufFile, GgufType, TensorInfo};
-use rci_kernels::{add_in_place, mul, rmsnorm, silu};
+use rci_kernels::{FeatureSet, Registry, SelectionReport, add_in_place, mul, silu};
 use rci_memory::MappedFile;
 use rci_quant::{dequantize, quantized_gemv, row_bytes};
 use rci_tensor::DType;
@@ -264,7 +276,7 @@ pub fn validate_llama_model(file: &GgufFile, info: &ModelInfo) -> Result<LlamaDi
         .context_length
         .ok_or_else(|| missing("llama.context_length"))? as usize;
 
-    if hidden % heads != 0 {
+    if !hidden.is_multiple_of(heads) {
         return Err(EngineError::InvalidConfig {
             reason: format!(
                 "llama.embedding_length ({hidden}) is not divisible by \
@@ -274,7 +286,7 @@ pub fn validate_llama_model(file: &GgufFile, info: &ModelInfo) -> Result<LlamaDi
         });
     }
     let head_dim = hidden / heads;
-    if heads % kv_heads != 0 {
+    if !heads.is_multiple_of(kv_heads) {
         return Err(EngineError::InvalidConfig {
             reason: format!(
                 "llama.attention.head_count ({heads}) is not divisible by \
@@ -438,6 +450,14 @@ pub struct LlamaModel {
     rope_theta: f32,
     bos_token_id: Option<u32>,
     eos_token_id: Option<u32>,
+    /// Kernel registry + usable feature set, detected once at
+    /// load. The forward pass dispatches RMSNorm through this
+    /// registry, so the norm runs AVX2 on a machine whose
+    /// usable features include `avx2` and scalar otherwise —
+    /// without re-detecting hardware per token. (GEMV dispatch
+    /// lives in `rci-quant` and is decided the same way.)
+    registry: Registry,
+    features: FeatureSet,
 }
 
 impl LlamaModel {
@@ -508,6 +528,11 @@ impl LlamaModel {
         let rope_theta = info.rope_freq_base.unwrap_or(DEFAULT_ROPE_FREQ_BASE);
         let bos_token_id = info.bos_token_id;
         let eos_token_id = info.eos_token_id;
+        // Detect the usable features once, at load: the registry
+        // selects the RMSNorm backend for the whole model
+        // lifetime from this set (AVX2 on this machine).
+        let features = FeatureSet::detect();
+        let registry = Registry::default_registry();
 
         Ok(Self {
             mapped,
@@ -520,6 +545,8 @@ impl LlamaModel {
             rope_theta,
             bos_token_id,
             eos_token_id,
+            registry,
+            features,
         })
     }
 
@@ -616,6 +643,16 @@ impl LlamaModel {
     #[must_use]
     pub fn rope_theta(&self) -> f32 {
         self.rope_theta
+    }
+
+    /// The kernel selection report for the feature set
+    /// detected at load: for every operation, which backend the
+    /// registry selected (AVX2 RMSNorm on this machine) and why
+    /// the others were not. Exposed so runs can record which
+    /// kernels actually ran — never inferred from build flags.
+    #[must_use]
+    pub fn dispatch_report(&self) -> SelectionReport {
+        self.registry.report(&self.features)
     }
 
     /// BOS token id from the file, if present.
@@ -750,9 +787,12 @@ impl LlamaModel {
     /// appending its K/V to every layer's cache and leaving the
     /// logits for this position in `session.logits`.
     ///
-    /// Scalar F32 activations throughout; the scalar path is
-    /// the correctness oracle. No large buffer is allocated
-    /// here: every intermediate lives in `session.scratch`.
+    /// F32 activations throughout; the scalar paths are the
+    /// correctness oracles, but RMSNorm runs through the
+    /// registry dispatch and GEMV through `rci-quant`'s AVX2
+    /// dispatch on a machine with usable AVX2/FMA (see the
+    /// module docs). No large buffer is allocated here: every
+    /// intermediate lives in `session.scratch`.
     fn forward(&self, session: &mut LlamaSession<'_>, token: u32) -> Result<(), EngineError> {
         let pos = session.position;
         let dims = self.dims;
@@ -774,12 +814,12 @@ impl LlamaModel {
             )?;
             {
                 let s = &mut session.scratch;
-                rmsnorm(&s.x, Some(&s.norm_w), eps, &mut s.normed).map_err(|e| {
-                    EngineError::ExecutionFailed {
+                self.registry
+                    .rmsnorm(&s.x, Some(&s.norm_w), eps, &mut s.normed, &self.features)
+                    .map_err(|e| EngineError::ExecutionFailed {
                         op: format!("rmsnorm {prefix}.attn_norm"),
                         reason: e.to_string(),
-                    }
-                })?;
+                    })?;
             }
 
             // QKV projections.
@@ -915,12 +955,12 @@ impl LlamaModel {
             )?;
             {
                 let s = &mut session.scratch;
-                rmsnorm(&s.x, Some(&s.norm_w), eps, &mut s.normed).map_err(|e| {
-                    EngineError::ExecutionFailed {
+                self.registry
+                    .rmsnorm(&s.x, Some(&s.norm_w), eps, &mut s.normed, &self.features)
+                    .map_err(|e| EngineError::ExecutionFailed {
                         op: format!("rmsnorm {prefix}.ffn_norm"),
                         reason: e.to_string(),
-                    }
-                })?;
+                    })?;
             }
 
             // Gate/up projections, SwiGLU, down projection.
@@ -984,12 +1024,12 @@ impl LlamaModel {
         self.norm_weight("output_norm.weight", &mut session.scratch.norm_w)?;
         {
             let s = &mut session.scratch;
-            rmsnorm(&s.x, Some(&s.norm_w), eps, &mut s.normed).map_err(|e| {
-                EngineError::ExecutionFailed {
+            self.registry
+                .rmsnorm(&s.x, Some(&s.norm_w), eps, &mut s.normed, &self.features)
+                .map_err(|e| EngineError::ExecutionFailed {
                     op: "rmsnorm output_norm".to_string(),
                     reason: e.to_string(),
-                }
-            })?;
+                })?;
         }
         {
             let s = &mut session.scratch;

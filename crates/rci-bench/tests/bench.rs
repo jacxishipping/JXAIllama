@@ -1,4 +1,5 @@
 use rci_bench::{RunOptions, mean_stddev, median_ns, run_benchmarks};
+use rci_kernels::{FeatureSet, KernelOp, Registry};
 
 #[test]
 fn median_and_mean_stddev() {
@@ -29,7 +30,16 @@ fn run_dot_benchmark_produces_a_valid_report() {
     assert_eq!(workload.shape["len"], 1_000_000);
     assert_eq!(workload.measured_runs, 2);
     assert_eq!(workload.warmup_runs, 1);
-    assert_eq!(workload.selected_kernel, "dot-scalar");
+    // The selected kernel is whatever the registry selects
+    // for dot on this machine: "dot-avx2" where AVX2/FMA
+    // are usable (M3 Slice 2), "dot-scalar" elsewhere.
+    // (Before Slice 2 this was hard-coded to "dot-scalar",
+    // because no optimized kernel existed yet.)
+    let expected_kernel = Registry::default_registry()
+        .select_or_scalar(KernelOp::Dot, &FeatureSet::detect())
+        .name
+        .to_string();
+    assert_eq!(workload.selected_kernel, expected_kernel);
     assert_eq!(workload.correctness, "pass");
     assert!(workload.median_ns > 0.0);
     assert!(workload.throughput_per_sec > 0.0);
@@ -44,7 +54,7 @@ fn run_dot_benchmark_produces_a_valid_report() {
     // a property the report format can promise.
     let json = report.to_json().unwrap();
     assert!(json.contains("\"schema_version\": 1"));
-    assert!(json.contains("dot-scalar"));
+    assert!(json.contains(&expected_kernel));
     let parsed: rci_bench::BenchReport = serde_json::from_str(&json).unwrap();
     assert_eq!(parsed.schema_version, report.schema_version);
     assert_eq!(parsed.engine, report.engine);

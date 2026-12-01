@@ -68,15 +68,15 @@ impl TokenizerInfo {
             ("bos_token_id", bos_token_id),
             ("eos_token_id", eos_token_id),
         ] {
-            if let Some(id) = id {
-                if id >= vocab_size {
-                    return Err(EngineError::InvalidConfig {
-                        reason: format!(
-                            "{label} is {id}, but it must be less than vocab_size {vocab_size}: \
+            if let Some(id) = id
+                && id >= vocab_size
+            {
+                return Err(EngineError::InvalidConfig {
+                    reason: format!(
+                        "{label} is {id}, but it must be less than vocab_size {vocab_size}: \
                             use a special-token id inside the vocabulary"
-                        ),
-                    });
-                }
+                    ),
+                });
             }
         }
         Ok(Self {

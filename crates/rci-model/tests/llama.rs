@@ -5,9 +5,9 @@
 //! `models/tinyllama-1.1b-chat-v1.0.Q8_0.gguf` (1.17 GB,
 //! memory-mapped, never copied). They are skipped with a note
 //! when the file is absent (it is gitignored and never
-//! committed). Real-model forward passes are scalar and slow
-//! (seconds per token), so prompts are 1–3 tokens and
-//! generation is at most 3 tokens.
+//! committed). Real-model forward passes are dispatched (AVX2
+//! on this machine, M3 Slice 3) and slow (seconds per token),
+//! so prompts are 1–3 tokens and generation is at most 3 tokens.
 //!
 //! The validation tests use synthetic `GgufFile` fixtures
 //! (small, fast) and exercise
@@ -17,6 +17,8 @@ use std::path::PathBuf;
 
 use rci_core::{EngineError, InferenceError};
 use rci_gguf::{GgufFile, GgufType, MetadataKv, MetadataValue, TensorInfo};
+#[cfg(target_arch = "x86_64")]
+use rci_kernels::KernelOp;
 use rci_model::{
     GenerationConfig, LlamaConfig, LlamaModel, ModelInfo, ModelMetadata, validate_llama_model,
 };
@@ -89,6 +91,39 @@ fn load_real_model_dimensions_and_inventory() {
     assert!(model.info().has_tensor("output.weight"));
     assert!(model.info().has_tensor("output_norm.weight"));
     assert!(model.info().has_tensor("blk.21.ffn_down.weight"));
+}
+
+/// M3 Slice 3: the model detects the usable features once at
+/// load and dispatches RMSNorm (and GEMV, via `rci-quant`)
+/// through the registry. On this machine that must select the
+/// AVX2 backends — this is the record of which kernels the
+/// forward pass actually runs, not an inference from build
+/// flags. The bitwise-determinism tests below still pass
+/// unchanged: two sessions on the same machine take the same
+/// dispatched path, so their logits agree exactly.
+#[test]
+#[cfg(target_arch = "x86_64")]
+fn dispatch_report_selects_avx2_on_this_machine() {
+    let Some(model) = load_real_model(LlamaConfig::default()) else {
+        return;
+    };
+    let report = model.dispatch_report();
+    eprintln!("{}", report.to_text());
+    for (op, candidate) in [
+        (KernelOp::RmsNorm, "rmsnorm-avx2"),
+        (KernelOp::Gemv, "gemv-avx2"),
+    ] {
+        let selected = report
+            .entries
+            .iter()
+            .find(|e| e.op == op && e.candidate == candidate)
+            .unwrap_or_else(|| panic!("report has no {candidate} entry"));
+        assert!(
+            selected.eligible,
+            "{candidate} must be selected on this machine: {:?}",
+            selected.reason
+        );
+    }
 }
 
 #[test]

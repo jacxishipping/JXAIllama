@@ -67,12 +67,12 @@ impl EngineConfig {
                 });
             }
         }
-        if let Some(limit) = self.memory_limit_bytes {
-            if limit == 0 {
-                return Err(EngineError::InvalidConfig {
-                    reason: "memory_limit_bytes must be at least 1".to_string(),
-                });
-            }
+        if let Some(limit) = self.memory_limit_bytes
+            && limit == 0
+        {
+            return Err(EngineError::InvalidConfig {
+                reason: "memory_limit_bytes must be at least 1".to_string(),
+            });
         }
         Ok(())
     }

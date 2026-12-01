@@ -1,0 +1,281 @@
+{
+  "architecture": "x86_64",
+  "vendor": "AuthenticAMD",
+  "model_name": "AMD EPYC 9D25 126-Core Processor",
+  "family": 26,
+  "model": 17,
+  "stepping": 0,
+  "logical_cores": 4,
+  "physical_cores": 4,
+  "threads_per_core": 1,
+  "sockets": 1,
+  "features": [
+    {
+      "name": "sse",
+      "advertised": true,
+      "os_usable": true,
+      "usable": true
+    },
+    {
+      "name": "sse2",
+      "advertised": true,
+      "os_usable": true,
+      "usable": true
+    },
+    {
+      "name": "sse3",
+      "advertised": true,
+      "os_usable": true,
+      "usable": true
+    },
+    {
+      "name": "ssse3",
+      "advertised": true,
+      "os_usable": true,
+      "usable": true
+    },
+    {
+      "name": "sse4.1",
+      "advertised": true,
+      "os_usable": true,
+      "usable": true
+    },
+    {
+      "name": "sse4.2",
+      "advertised": true,
+      "os_usable": true,
+      "usable": true
+    },
+    {
+      "name": "popcnt",
+      "advertised": true,
+      "os_usable": true,
+      "usable": true
+    },
+    {
+      "name": "aes",
+      "advertised": true,
+      "os_usable": true,
+      "usable": true
+    },
+    {
+      "name": "pclmulqdq",
+      "advertised": true,
+      "os_usable": true,
+      "usable": true
+    },
+    {
+      "name": "fma",
+      "advertised": true,
+      "os_usable": true,
+      "usable": true
+    },
+    {
+      "name": "f16c",
+      "advertised": true,
+      "os_usable": true,
+      "usable": true
+    },
+    {
+      "name": "avx",
+      "advertised": true,
+      "os_usable": true,
+      "usable": true
+    },
+    {
+      "name": "bmi1",
+      "advertised": true,
+      "os_usable": true,
+      "usable": true
+    },
+    {
+      "name": "bmi2",
+      "advertised": true,
+      "os_usable": true,
+      "usable": true
+    },
+    {
+      "name": "avx2",
+      "advertised": true,
+      "os_usable": true,
+      "usable": true
+    },
+    {
+      "name": "avx512f",
+      "advertised": true,
+      "os_usable": true,
+      "usable": true
+    },
+    {
+      "name": "avx512dq",
+      "advertised": true,
+      "os_usable": true,
+      "usable": true
+    },
+    {
+      "name": "avx512cd",
+      "advertised": true,
+      "os_usable": true,
+      "usable": true
+    },
+    {
+      "name": "avx512bw",
+      "advertised": true,
+      "os_usable": true,
+      "usable": true
+    },
+    {
+      "name": "avx512vl",
+      "advertised": true,
+      "os_usable": true,
+      "usable": true
+    },
+    {
+      "name": "avx512vbmi",
+      "advertised": true,
+      "os_usable": true,
+      "usable": true
+    },
+    {
+      "name": "avx512vbmi2",
+      "advertised": true,
+      "os_usable": true,
+      "usable": true
+    },
+    {
+      "name": "avx512vnni",
+      "advertised": true,
+      "os_usable": true,
+      "usable": true
+    },
+    {
+      "name": "avx512bitalg",
+      "advertised": true,
+      "os_usable": true,
+      "usable": true
+    },
+    {
+      "name": "avx512vpopcntdq",
+      "advertised": true,
+      "os_usable": true,
+      "usable": true
+    },
+    {
+      "name": "avx512bf16",
+      "advertised": true,
+      "os_usable": true,
+      "usable": true
+    },
+    {
+      "name": "avx512ifma",
+      "advertised": true,
+      "os_usable": true,
+      "usable": true
+    },
+    {
+      "name": "avx512fp16",
+      "advertised": false,
+      "os_usable": null,
+      "usable": false
+    },
+    {
+      "name": "avxvnni",
+      "advertised": true,
+      "os_usable": true,
+      "usable": true
+    },
+    {
+      "name": "gfni",
+      "advertised": true,
+      "os_usable": true,
+      "usable": true
+    },
+    {
+      "name": "vaes",
+      "advertised": true,
+      "os_usable": true,
+      "usable": true
+    },
+    {
+      "name": "vpclmulqdq",
+      "advertised": true,
+      "os_usable": true,
+      "usable": true
+    },
+    {
+      "name": "sha",
+      "advertised": true,
+      "os_usable": true,
+      "usable": true
+    },
+    {
+      "name": "rdrand",
+      "advertised": true,
+      "os_usable": true,
+      "usable": true
+    },
+    {
+      "name": "amx-tile",
+      "advertised": false,
+      "os_usable": null,
+      "usable": false
+    },
+    {
+      "name": "amx-bf16",
+      "advertised": false,
+      "os_usable": null,
+      "usable": false
+    },
+    {
+      "name": "amx-int8",
+      "advertised": false,
+      "os_usable": null,
+      "usable": false
+    }
+  ],
+  "caches": [
+    {
+      "level": 1,
+      "kind": "Data",
+      "size_bytes": 49152,
+      "line_size_bytes": 64
+    },
+    {
+      "level": 1,
+      "kind": "Instruction",
+      "size_bytes": 32768,
+      "line_size_bytes": 64
+    },
+    {
+      "level": 2,
+      "kind": "Unified",
+      "size_bytes": 1048576,
+      "line_size_bytes": 64
+    },
+    {
+      "level": 3,
+      "kind": "Unified",
+      "size_bytes": 33554432,
+      "line_size_bytes": 64
+    }
+  ],
+  "numa_nodes": [
+    {
+      "id": 0,
+      "cpus": [
+        0,
+        1,
+        2,
+        3
+      ],
+      "total_memory_bytes": 8319598592
+    }
+  ],
+  "total_memory_bytes": 8319598592,
+  "available_memory_bytes": 5814030336,
+  "os": {
+    "kernel_release": "7.0.0-44-generic",
+    "os_name": "Ubuntu",
+    "os_version": "24.04"
+  }
+}

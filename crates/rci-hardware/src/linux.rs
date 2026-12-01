@@ -147,10 +147,10 @@ pub fn parse_cpuinfo_physical_cores(text: &str) -> Option<usize> {
 pub fn parse_cpuinfo_sockets(text: &str) -> Option<usize> {
     let mut ids: BTreeSet<String> = BTreeSet::new();
     for line in text.lines() {
-        if let Some((key, value)) = line.split_once(':') {
-            if key.trim() == "physical id" {
-                ids.insert(value.trim().to_string());
-            }
+        if let Some((key, value)) = line.split_once(':')
+            && key.trim() == "physical id"
+        {
+            ids.insert(value.trim().to_string());
         }
     }
     if ids.is_empty() {

@@ -154,22 +154,22 @@ impl ModelMetadata {
         // (TinyLlama): fall back to the length of the tokenizer
         // tokens array, which is the vocabulary by definition.
         let mut vocab_size = read_u32(file, "llama.vocab_size");
-        if vocab_size.is_none() {
-            if let Some(MetadataValue::Array(tokens)) = file.metadata("tokenizer.ggml.tokens") {
-                let len = tokens.len();
-                if len == 0 || len > MAX_VOCAB_SIZE as usize {
-                    return Err(EngineError::InvalidConfig {
-                        reason: format!(
-                            "metadata key 'tokenizer.ggml.tokens' has {len} entries, but the \
+        if vocab_size.is_none()
+            && let Some(MetadataValue::Array(tokens)) = file.metadata("tokenizer.ggml.tokens")
+        {
+            let len = tokens.len();
+            if len == 0 || len > MAX_VOCAB_SIZE as usize {
+                return Err(EngineError::InvalidConfig {
+                    reason: format!(
+                        "metadata key 'tokenizer.ggml.tokens' has {len} entries, but the \
                             vocabulary size must be between 1 and {MAX_VOCAB_SIZE} (and \
                             'llama.vocab_size' is absent, so the tokens array is the only \
                             source of the vocabulary size): the GGUF file's metadata is \
                             corrupt or not a model this build understands"
-                        ),
-                    });
-                }
-                vocab_size = Some(len as u32);
+                    ),
+                });
             }
+            vocab_size = Some(len as u32);
         }
         let rope_freq_base = read_f32(file, "llama.rope.freq_base");
         let layer_norm_rms_epsilon = read_f32(file, "llama.attention.layer_norm_rms_epsilon");

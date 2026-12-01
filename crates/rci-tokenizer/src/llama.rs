@@ -547,13 +547,13 @@ impl LlamaTokenizer {
             ("tokenizer.ggml.bos_token_id", bos_token_id),
             ("tokenizer.ggml.eos_token_id", eos_token_id),
         ] {
-            if let Some(id) = id {
-                if id >= vocab_size {
-                    return Err(invalid_config(format!(
-                        "'{label}' is {id}, but it must be less than the vocabulary \
+            if let Some(id) = id
+                && id >= vocab_size
+            {
+                return Err(invalid_config(format!(
+                    "'{label}' is {id}, but it must be less than the vocabulary \
                         size {vocab_size}"
-                    )));
-                }
+                )));
             }
         }
         if add_bos_token && bos_token_id.is_none() {

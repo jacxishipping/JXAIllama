@@ -198,10 +198,10 @@ impl SelectionReport {
                 entry.candidate,
                 entry.backend
             ));
-            if !entry.eligible {
-                if let Some(reason) = &entry.reason {
-                    out.push_str(&format!(" — not selected: {reason}"));
-                }
+            if !entry.eligible
+                && let Some(reason) = &entry.reason
+            {
+                out.push_str(&format!(" — not selected: {reason}"));
             }
             out.push('\n');
         }
@@ -233,16 +233,23 @@ impl Registry {
                 available: true,
             });
         }
-        // Optimized descriptors, in priority order. None is
-        // available yet; M3–M5 flip them as code lands.
-        let optimized: [KernelCandidate; 6] = [
+        // Optimized descriptors, in priority order. The AVX2
+        // and AVX-512 candidates are available on x86-64
+        // builds, where their code is linked in (M3 Slices
+        // 2 and 5); the NEON candidates are available on
+        // AArch64 builds, where their code is linked in
+        // (M3 Slice 4); off their home architecture they
+        // are not in this build, so they can never be
+        // selected there. SVE is still a descriptor only —
+        // no SVE hardware is available to test on.
+        let optimized: [KernelCandidate; 9] = [
             KernelCandidate {
                 op: KernelOp::Gemm,
                 name: "gemm-avx512",
                 backend: KernelBackend::Avx512,
                 requires: &["avx512f", "avx512bw", "avx512vl"],
                 priority: 20,
-                available: false,
+                available: cfg!(target_arch = "x86_64"),
             },
             KernelCandidate {
                 op: KernelOp::Gemm,
@@ -250,7 +257,7 @@ impl Registry {
                 backend: KernelBackend::Avx2,
                 requires: &["avx2", "fma"],
                 priority: 10,
-                available: false,
+                available: cfg!(target_arch = "x86_64"),
             },
             KernelCandidate {
                 op: KernelOp::Gemm,
@@ -258,7 +265,7 @@ impl Registry {
                 backend: KernelBackend::Neon,
                 requires: &["neon"],
                 priority: 10,
-                available: false,
+                available: cfg!(target_arch = "aarch64"),
             },
             KernelCandidate {
                 op: KernelOp::Dot,
@@ -266,7 +273,7 @@ impl Registry {
                 backend: KernelBackend::Avx2,
                 requires: &["avx2", "fma"],
                 priority: 10,
-                available: false,
+                available: cfg!(target_arch = "x86_64"),
             },
             KernelCandidate {
                 op: KernelOp::Dot,
@@ -274,7 +281,23 @@ impl Registry {
                 backend: KernelBackend::Neon,
                 requires: &["neon"],
                 priority: 10,
-                available: false,
+                available: cfg!(target_arch = "aarch64"),
+            },
+            KernelCandidate {
+                op: KernelOp::Gemv,
+                name: "gemv-avx2",
+                backend: KernelBackend::Avx2,
+                requires: &["avx2", "fma"],
+                priority: 10,
+                available: cfg!(target_arch = "x86_64"),
+            },
+            KernelCandidate {
+                op: KernelOp::Gemv,
+                name: "gemv-neon",
+                backend: KernelBackend::Neon,
+                requires: &["neon"],
+                priority: 10,
+                available: cfg!(target_arch = "aarch64"),
             },
             KernelCandidate {
                 op: KernelOp::RmsNorm,
@@ -282,7 +305,15 @@ impl Registry {
                 backend: KernelBackend::Avx2,
                 requires: &["avx2"],
                 priority: 10,
-                available: false,
+                available: cfg!(target_arch = "x86_64"),
+            },
+            KernelCandidate {
+                op: KernelOp::RmsNorm,
+                name: "rmsnorm-neon",
+                backend: KernelBackend::Neon,
+                requires: &["neon"],
+                priority: 10,
+                available: cfg!(target_arch = "aarch64"),
             },
         ];
         candidates.extend(optimized);
@@ -369,19 +400,24 @@ impl Registry {
     }
 
     /// Dispatch a dot product through the selected candidate.
-    /// Today only the scalar implementation exists, so this
-    /// always runs scalar; the selection is recorded in the
-    /// report, and future candidates plug in here.
+    /// On x86-64 with `avx2`+`fma` usable this runs the AVX2
+    /// kernel; on AArch64 with `neon` usable it runs the NEON
+    /// kernel; otherwise it runs the scalar kernel. The
+    /// selection is recorded in the report.
     ///
     /// # Errors
     ///
     /// [`KernelError`] from the underlying kernel, or
     /// [`KernelError::Unavailable`] if a selected candidate
     /// has no implementation (cannot happen for the default
-    /// registry).
+    /// registry: an AVX2/NEON candidate is only selectable
+    /// where its code is linked in and its features are
+    /// usable).
     pub fn dot(&self, a: &[f32], b: &[f32], features: &FeatureSet) -> Result<f32, KernelError> {
         match self.select_or_scalar(KernelOp::Dot, features).backend {
             KernelBackend::Scalar => crate::reduce::dot(a, b),
+            KernelBackend::Avx2 => dot_avx2(a, b),
+            KernelBackend::Neon => dot_neon(a, b),
             _ => Err(KernelError::Unavailable),
         }
     }
@@ -396,6 +432,9 @@ impl Registry {
             KernelBackend::Scalar => {
                 crate::gemm::gemm(call.dims, call.a, call.b, call.c, call.alpha, call.beta)
             }
+            KernelBackend::Avx2 => gemm_avx2(call),
+            KernelBackend::Avx512 => gemm_avx512(call),
+            KernelBackend::Neon => gemm_neon(call),
             _ => Err(KernelError::Unavailable),
         }
     }
@@ -410,6 +449,8 @@ impl Registry {
             KernelBackend::Scalar => crate::gemm::gemv(
                 call.m, call.n, call.a, call.x, call.y, call.alpha, call.beta,
             ),
+            KernelBackend::Avx2 => gemv_avx2(call),
+            KernelBackend::Neon => gemv_neon(call),
             _ => Err(KernelError::Unavailable),
         }
     }
@@ -429,9 +470,143 @@ impl Registry {
     ) -> Result<(), KernelError> {
         match self.select_or_scalar(KernelOp::RmsNorm, features).backend {
             KernelBackend::Scalar => crate::rmsnorm::rmsnorm(x, weight, eps, out),
+            KernelBackend::Avx2 => rmsnorm_avx2(x, weight, eps, out),
+            KernelBackend::Neon => rmsnorm_neon(x, weight, eps, out),
             _ => Err(KernelError::Unavailable),
         }
     }
+}
+
+/// AVX2 dispatch helpers. On x86-64 they call the AVX2
+/// kernels in [`crate::avx2`]; on other architectures the
+/// AVX2 candidates are `available: false`, so dispatch can
+/// never select them there — these stubs are unreachable
+/// through the default registry and exist only so the
+/// `match` arms above compile on every target.
+#[cfg(target_arch = "x86_64")]
+fn dot_avx2(a: &[f32], b: &[f32]) -> Result<f32, KernelError> {
+    crate::avx2::dot_avx2(a, b)
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn dot_avx2(_a: &[f32], _b: &[f32]) -> Result<f32, KernelError> {
+    Err(KernelError::Unavailable)
+}
+
+#[cfg(target_arch = "x86_64")]
+fn gemm_avx2(call: GemmCall<'_>) -> Result<(), KernelError> {
+    crate::avx2::gemm_avx2(call.dims, call.a, call.b, call.c, call.alpha, call.beta)
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn gemm_avx2(_call: GemmCall<'_>) -> Result<(), KernelError> {
+    Err(KernelError::Unavailable)
+}
+
+/// AVX-512 dispatch helper. On x86-64 it calls the AVX-512
+/// GEMM in [`crate::avx512`]; on other architectures the
+/// AVX-512 candidate is `available: false`, so dispatch can
+/// never select it there — this stub is unreachable through
+/// the default registry and exists only so the `match` arm
+/// above compiles on every target.
+#[cfg(target_arch = "x86_64")]
+fn gemm_avx512(call: GemmCall<'_>) -> Result<(), KernelError> {
+    crate::avx512::gemm_avx512(call.dims, call.a, call.b, call.c, call.alpha, call.beta)
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn gemm_avx512(_call: GemmCall<'_>) -> Result<(), KernelError> {
+    Err(KernelError::Unavailable)
+}
+
+#[cfg(target_arch = "x86_64")]
+fn gemv_avx2(call: GemvCall<'_>) -> Result<(), KernelError> {
+    crate::avx2::gemv_avx2(
+        call.m, call.n, call.a, call.x, call.y, call.alpha, call.beta,
+    )
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn gemv_avx2(_call: GemvCall<'_>) -> Result<(), KernelError> {
+    Err(KernelError::Unavailable)
+}
+
+#[cfg(target_arch = "x86_64")]
+fn rmsnorm_avx2(
+    x: &[f32],
+    weight: Option<&[f32]>,
+    eps: f32,
+    out: &mut [f32],
+) -> Result<(), KernelError> {
+    crate::avx2::rmsnorm_avx2(x, weight, eps, out)
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn rmsnorm_avx2(
+    _x: &[f32],
+    _weight: Option<&[f32]>,
+    _eps: f32,
+    _out: &mut [f32],
+) -> Result<(), KernelError> {
+    Err(KernelError::Unavailable)
+}
+
+/// NEON dispatch helpers. On AArch64 they call the NEON
+/// kernels in [`crate::neon`]; on other architectures the
+/// NEON candidates are `available: false`, so dispatch can
+/// never select them there — these stubs are unreachable
+/// through the default registry and exist only so the
+/// `match` arms above compile on every target.
+#[cfg(target_arch = "aarch64")]
+fn dot_neon(a: &[f32], b: &[f32]) -> Result<f32, KernelError> {
+    crate::neon::dot_neon(a, b)
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+fn dot_neon(_a: &[f32], _b: &[f32]) -> Result<f32, KernelError> {
+    Err(KernelError::Unavailable)
+}
+
+#[cfg(target_arch = "aarch64")]
+fn gemm_neon(call: GemmCall<'_>) -> Result<(), KernelError> {
+    crate::neon::gemm_neon(call.dims, call.a, call.b, call.c, call.alpha, call.beta)
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+fn gemm_neon(_call: GemmCall<'_>) -> Result<(), KernelError> {
+    Err(KernelError::Unavailable)
+}
+
+#[cfg(target_arch = "aarch64")]
+fn gemv_neon(call: GemvCall<'_>) -> Result<(), KernelError> {
+    crate::neon::gemv_neon(
+        call.m, call.n, call.a, call.x, call.y, call.alpha, call.beta,
+    )
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+fn gemv_neon(_call: GemvCall<'_>) -> Result<(), KernelError> {
+    Err(KernelError::Unavailable)
+}
+
+#[cfg(target_arch = "aarch64")]
+fn rmsnorm_neon(
+    x: &[f32],
+    weight: Option<&[f32]>,
+    eps: f32,
+    out: &mut [f32],
+) -> Result<(), KernelError> {
+    crate::neon::rmsnorm_neon(x, weight, eps, out)
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+fn rmsnorm_neon(
+    _x: &[f32],
+    _weight: Option<&[f32]>,
+    _eps: f32,
+    _out: &mut [f32],
+) -> Result<(), KernelError> {
+    Err(KernelError::Unavailable)
 }
 
 /// Arguments for a registry-dispatched GEMM.

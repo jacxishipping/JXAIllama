@@ -39,7 +39,7 @@ impl<'a> TensorView<'a> {
                 got: bytes.len(),
             });
         }
-        if !bytes.is_empty() && bytes.as_ptr() as usize % desc.alignment != 0 {
+        if !bytes.is_empty() && !(bytes.as_ptr() as usize).is_multiple_of(desc.alignment) {
             return Err(TensorError::Misaligned {
                 required: desc.alignment,
             });
@@ -152,7 +152,7 @@ impl<'a> TensorViewMut<'a> {
                 got: bytes.len(),
             });
         }
-        if !bytes.is_empty() && bytes.as_ptr() as usize % desc.alignment != 0 {
+        if !bytes.is_empty() && !(bytes.as_ptr() as usize).is_multiple_of(desc.alignment) {
             return Err(TensorError::Misaligned {
                 required: desc.alignment,
             });

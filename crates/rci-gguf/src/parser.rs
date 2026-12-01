@@ -220,7 +220,7 @@ fn tensor_byte_length(name: &str, dimensions: &[u64], dtype: GgufType) -> Result
             .ok_or_else(|| GgufError::DimensionOverflow(name.to_string()))?;
     }
     let (block_elements, block_bytes) = dtype.block();
-    if elements % block_elements != 0 {
+    if !elements.is_multiple_of(block_elements) {
         return Err(GgufError::QuantizedShapeMismatch(
             name.to_string(),
             elements,

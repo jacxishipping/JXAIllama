@@ -90,7 +90,7 @@ fn view_rejects_misaligned_data() {
     let backing = vec![0_u8; 256];
     let base = backing.as_ptr() as usize;
     let offset = (1..64)
-        .find(|o| (base + o) % 64 != 0)
+        .find(|o| !(base + o).is_multiple_of(64))
         .expect("some offset in 1..64 is misaligned");
     let bytes = &backing[offset..offset + 16];
     assert_ne!(bytes.as_ptr() as usize % 64, 0);

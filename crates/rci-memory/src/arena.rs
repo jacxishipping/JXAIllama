@@ -102,16 +102,16 @@ impl Arena {
         if let Some(last) = self.chunks.len().checked_sub(1) {
             let cursor = self.cursors[last];
             let start = align_up(cursor, alignment);
-            if let Some(end) = start.checked_add(size) {
-                if end <= self.chunks[last].len() {
-                    self.cursors[last] = end;
-                    self.allocated_bytes += size;
-                    return Ok(ArenaHandle {
-                        chunk: last,
-                        offset: start,
-                        len: size,
-                    });
-                }
+            if let Some(end) = start.checked_add(size)
+                && end <= self.chunks[last].len()
+            {
+                self.cursors[last] = end;
+                self.allocated_bytes += size;
+                return Ok(ArenaHandle {
+                    chunk: last,
+                    offset: start,
+                    len: size,
+                });
             }
         }
         // Need a new chunk: doubling, capped, or dedicated.

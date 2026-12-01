@@ -43,7 +43,7 @@ pub fn encoded_bytes(dtype: DType, num_elements: usize) -> Option<usize> {
         DType::F32 => num_elements.checked_mul(4),
         DType::F16 => num_elements.checked_mul(2),
         DType::Q8_0 | DType::Q4_0 => {
-            if num_elements % BLOCK_ELEMENTS != 0 {
+            if !num_elements.is_multiple_of(BLOCK_ELEMENTS) {
                 return None;
             }
             let block_bytes = match dtype {
@@ -79,7 +79,7 @@ fn check_quant_lengths(
     data: &[u8],
     out_len: usize,
 ) -> Result<usize, QuantError> {
-    if out_len % BLOCK_ELEMENTS != 0 {
+    if !out_len.is_multiple_of(BLOCK_ELEMENTS) {
         return Err(QuantError::InvalidBlockSize {
             dtype,
             what: "output elements",
@@ -87,7 +87,7 @@ fn check_quant_lengths(
             block_size: BLOCK_ELEMENTS,
         });
     }
-    if data.len() % block_bytes != 0 {
+    if !data.len().is_multiple_of(block_bytes) {
         return Err(QuantError::InvalidBlockSize {
             dtype,
             what: "encoded data",
@@ -125,7 +125,7 @@ pub fn dequantize_q8_0(data: &[u8], out: &mut [f32]) -> Result<(), QuantError> {
     check_quant_lengths(DType::Q8_0, Q8_0_BLOCK_BYTES, data, out.len())?;
     for (out_block, block) in out
         .chunks_mut(BLOCK_ELEMENTS)
-        .zip(data.chunks_exact(Q8_0_BLOCK_BYTES))
+        .zip(data.as_chunks::<Q8_0_BLOCK_BYTES>().0)
     {
         let scale = block_scale(block);
         for (dst, &q) in out_block.iter_mut().zip(&block[2..]) {
@@ -145,7 +145,7 @@ pub fn dequantize_q4_0(data: &[u8], out: &mut [f32]) -> Result<(), QuantError> {
     check_quant_lengths(DType::Q4_0, Q4_0_BLOCK_BYTES, data, out.len())?;
     for (out_block, block) in out
         .chunks_mut(BLOCK_ELEMENTS)
-        .zip(data.chunks_exact(Q4_0_BLOCK_BYTES))
+        .zip(data.as_chunks::<Q4_0_BLOCK_BYTES>().0)
     {
         let scale = block_scale(block);
         // Each packed byte holds two elements: low nibble first.
@@ -170,7 +170,7 @@ pub fn dequantize_f16(data: &[u8], out: &mut [f32]) -> Result<(), QuantError> {
             got: data.len(),
         });
     }
-    for (dst, pair) in out.iter_mut().zip(data.chunks_exact(2)) {
+    for (dst, pair) in out.iter_mut().zip(data.as_chunks::<2>().0) {
         *dst = f16::from_bits(u16::from_le_bytes([pair[0], pair[1]])).to_f32();
     }
     Ok(())
@@ -191,7 +191,7 @@ pub fn dequantize_f32(data: &[u8], out: &mut [f32]) -> Result<(), QuantError> {
             got: data.len(),
         });
     }
-    for (dst, quad) in out.iter_mut().zip(data.chunks_exact(4)) {
+    for (dst, quad) in out.iter_mut().zip(data.as_chunks::<4>().0) {
         *dst = f32::from_le_bytes([quad[0], quad[1], quad[2], quad[3]]);
     }
     Ok(())

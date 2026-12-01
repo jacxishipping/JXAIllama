@@ -124,14 +124,14 @@ impl TensorDesc {
             .ok_or_else(|| TensorError::ShapeOverflow {
                 shape: self.shape.dims().to_vec(),
             })?;
-        if let Some(block) = self.dtype.quant_block() {
-            if elements % block.elements_per_block != 0 {
-                return Err(TensorError::QuantizedShapeMismatch {
-                    elements,
-                    block: block.elements_per_block,
-                    dtype: self.dtype,
-                });
-            }
+        if let Some(block) = self.dtype.quant_block()
+            && !elements.is_multiple_of(block.elements_per_block)
+        {
+            return Err(TensorError::QuantizedShapeMismatch {
+                elements,
+                block: block.elements_per_block,
+                dtype: self.dtype,
+            });
         }
         // Stride arithmetic must not overflow.
         if max_element_offset(&self.shape, &self.strides).is_none() {

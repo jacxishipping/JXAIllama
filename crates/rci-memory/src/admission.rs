@@ -91,13 +91,13 @@ pub fn check_admission(
     workspace_bytes: u64,
 ) -> Result<LoadEstimate, MemoryError> {
     let estimate = estimate(model_bytes, workspace_bytes, system_available_bytes());
-    if let Some(available) = estimate.available_bytes {
-        if !estimate.fits {
-            return Err(MemoryError::InsufficientMemory {
-                required: estimate.required_bytes,
-                available,
-            });
-        }
+    if let Some(available) = estimate.available_bytes
+        && !estimate.fits
+    {
+        return Err(MemoryError::InsufficientMemory {
+            required: estimate.required_bytes,
+            available,
+        });
     }
     Ok(estimate)
 }

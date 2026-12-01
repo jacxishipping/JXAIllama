@@ -231,7 +231,7 @@ pub fn apply_rope(
     theta: f32,
     head_dim: usize,
 ) -> Result<(), EngineError> {
-    if head_dim == 0 || head_dim % 2 != 0 {
+    if head_dim == 0 || !head_dim.is_multiple_of(2) {
         return Err(EngineError::InvalidShape {
             what: "apply_rope".to_string(),
             shape: vec![head_dim],

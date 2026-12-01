@@ -25,15 +25,15 @@ pub fn rmsnorm(
             got: out.len(),
         });
     }
-    if let Some(w) = weight {
-        if w.len() != x.len() {
-            return Err(KernelError::ShapeMismatch {
-                a: "x",
-                a_len: x.len(),
-                b: "weight",
-                b_len: w.len(),
-            });
-        }
+    if let Some(w) = weight
+        && w.len() != x.len()
+    {
+        return Err(KernelError::ShapeMismatch {
+            a: "x",
+            a_len: x.len(),
+            b: "weight",
+            b_len: w.len(),
+        });
     }
     if x.is_empty() {
         return Ok(());

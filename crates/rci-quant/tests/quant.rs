@@ -3,11 +3,18 @@
 //! dequantize-then-`rci_kernels::gemv` reference.
 
 use half::f16;
+use rci_kernels::FeatureSet;
 use rci_quant::{
     QuantError, dequantize, dequantize_f16, dequantize_q4_0, dequantize_q8_0, encoded_bytes,
-    quantized_gemv, row_bytes,
+    quantized_gemv, quantized_gemv_with_features, row_bytes,
 };
 use rci_tensor::DType;
+
+#[cfg(target_arch = "x86_64")]
+use rci_quant::quantized_gemv_avx2;
+
+#[cfg(target_arch = "aarch64")]
+use rci_quant::quantized_gemv_q8_0_neon;
 
 // ---------------------------------------------------------------------
 // Small deterministic PRNG (xorshift64*) so tests need no RNG crate.
@@ -38,7 +45,7 @@ fn rand_f32(state: &mut u64) -> f32 {
 fn encode_q8_0(values: &[f32]) -> Vec<u8> {
     assert_eq!(values.len() % 32, 0);
     let mut out = Vec::with_capacity(values.len() / 32 * 34);
-    for block in values.chunks_exact(32) {
+    for block in values.as_chunks::<32>().0 {
         let max_abs = block.iter().fold(0.0_f32, |m, &v| m.max(v.abs()));
         let scale = if max_abs == 0.0 { 1.0 } else { max_abs / 127.0 };
         out.extend_from_slice(&f16::from_f32(scale).to_bits().to_le_bytes());
@@ -54,11 +61,11 @@ fn encode_q8_0(values: &[f32]) -> Vec<u8> {
 fn encode_q4_0(values: &[f32]) -> Vec<u8> {
     assert_eq!(values.len() % 32, 0);
     let mut out = Vec::with_capacity(values.len() / 32 * 18);
-    for block in values.chunks_exact(32) {
+    for block in values.as_chunks::<32>().0 {
         let max_abs = block.iter().fold(0.0_f32, |m, &v| m.max(v.abs()));
         let scale = if max_abs == 0.0 { 1.0 } else { max_abs / 7.0 };
         out.extend_from_slice(&f16::from_f32(scale).to_bits().to_le_bytes());
-        for pair in block.chunks_exact(2) {
+        for pair in block.as_chunks::<2>().0 {
             let lo = (pair[0] / scale).round() as i32 + 8;
             let hi = (pair[1] / scale).round() as i32 + 8;
             let lo = lo.clamp(0, 15) as u8;
@@ -325,6 +332,13 @@ fn unsupported_dtype_is_rejected() {
 /// Run `quantized_gemv` and compare against dequantizing the whole
 /// weight and calling the scalar `rci_kernels::gemv` reference.
 /// Returns the observed max absolute difference.
+///
+/// M3 Slice 3: this runs the *scalar* path on purpose, via the
+/// forced-scalar dispatch seam (`FeatureSet::empty()`), so the
+/// exactness claims below still hold now that the public
+/// `quantized_gemv` dispatches Q8_0 to AVX2 on this machine.
+/// The dispatched (AVX2) path is checked separately, against
+/// this scalar oracle, in the `gemv_q8_0_avx2_*` tests below.
 fn gemv_vs_reference(dtype: DType, rows: usize, cols: usize, seed: u64) -> f32 {
     let mut rng = seed;
     let values: Vec<f32> = (0..rows * cols).map(|_| rand_f32(&mut rng)).collect();
@@ -338,7 +352,17 @@ fn gemv_vs_reference(dtype: DType, rows: usize, cols: usize, seed: u64) -> f32 {
 
     let mut y = vec![0.0_f32; rows];
     let mut scratch = vec![0.0_f32; cols];
-    quantized_gemv(dtype, &weight, rows, cols, &x, &mut y, &mut scratch).unwrap();
+    quantized_gemv_with_features(
+        dtype,
+        &weight,
+        rows,
+        cols,
+        &x,
+        &mut y,
+        &mut scratch,
+        &FeatureSet::empty(),
+    )
+    .unwrap();
 
     let mut deq = vec![0.0_f32; rows * cols];
     dequantize(dtype, &weight, &mut deq).unwrap();
@@ -505,4 +529,555 @@ fn gemv_rejects_bad_inputs() {
             got: 16,
         }
     );
+}
+
+// ---------------------------------------------------------------------
+// M3 Slice 3: AVX2 Q8_0 GEMV vs the scalar quantized GEMV (oracle)
+// ---------------------------------------------------------------------
+
+/// Tolerance: 1e-4 relative to the scalar result's magnitude,
+/// floored at 1.0 — the M3 plan tolerance, same convention as
+/// the Slice 2 AVX2 tests. AVX2 only reorders accumulation, so
+/// differences must stay within this bound.
+#[cfg(target_arch = "x86_64")]
+fn assert_close_slice(actual: &[f32], expected: &[f32]) {
+    assert_eq!(actual.len(), expected.len());
+    for (i, (&a, &e)) in actual.iter().zip(expected.iter()).enumerate() {
+        let allowed = 1e-4 * e.abs().max(1.0);
+        assert!(
+            (a - e).abs() <= allowed,
+            "index {i}: AVX2 {a} vs scalar {e}: diff {} exceeds allowed {allowed}",
+            (a - e).abs()
+        );
+    }
+}
+
+/// Run the AVX2 Q8_0 GEMV and the forced-scalar quantized GEMV on
+/// the same random weight, and check the AVX2 result against both
+/// the scalar oracle and the dequantize-then-`gemv` reference.
+/// The full-tensor reference needs a `rows * cols` F32 buffer,
+/// so callers with model shapes use
+/// [`check_avx2_vs_scalar_only`] instead.
+#[cfg(target_arch = "x86_64")]
+fn check_avx2_vs_scalar_and_reference(rows: usize, cols: usize, seed: u64) {
+    let mut rng = seed;
+    let values: Vec<f32> = (0..rows * cols).map(|_| rand_f32(&mut rng)).collect();
+    let weight = encode_q8_0(&values);
+    let x: Vec<f32> = (0..cols).map(|_| rand_f32(&mut rng)).collect();
+
+    let mut y_avx2 = vec![0.0_f32; rows];
+    let mut y_scalar = vec![0.0_f32; rows];
+    let mut scratch = vec![0.0_f32; cols];
+    quantized_gemv_avx2(
+        DType::Q8_0,
+        &weight,
+        rows,
+        cols,
+        &x,
+        &mut y_avx2,
+        &mut scratch,
+    )
+    .unwrap();
+    quantized_gemv_with_features(
+        DType::Q8_0,
+        &weight,
+        rows,
+        cols,
+        &x,
+        &mut y_scalar,
+        &mut scratch,
+        &FeatureSet::empty(),
+    )
+    .unwrap();
+    assert_close_slice(&y_avx2, &y_scalar);
+
+    let mut deq = vec![0.0_f32; rows * cols];
+    dequantize(DType::Q8_0, &weight, &mut deq).unwrap();
+    let mut y_ref = vec![0.0_f32; rows];
+    rci_kernels::gemv(rows, cols, &deq, &x, &mut y_ref, 1.0, 0.0).unwrap();
+    assert_close_slice(&y_avx2, &y_ref);
+}
+
+/// As [`check_avx2_vs_scalar_and_reference`], but without the
+/// full-tensor reference — for the model shapes, where the
+/// reference would need a `rows * cols` F32 copy.
+#[cfg(target_arch = "x86_64")]
+fn check_avx2_vs_scalar_only(rows: usize, cols: usize, seed: u64) {
+    let mut rng = seed;
+    let values: Vec<f32> = (0..rows * cols).map(|_| rand_f32(&mut rng)).collect();
+    let weight = encode_q8_0(&values);
+    let x: Vec<f32> = (0..cols).map(|_| rand_f32(&mut rng)).collect();
+
+    let mut y_avx2 = vec![0.0_f32; rows];
+    let mut y_scalar = vec![0.0_f32; rows];
+    let mut scratch = vec![0.0_f32; cols];
+    quantized_gemv_avx2(
+        DType::Q8_0,
+        &weight,
+        rows,
+        cols,
+        &x,
+        &mut y_avx2,
+        &mut scratch,
+    )
+    .unwrap();
+    quantized_gemv_with_features(
+        DType::Q8_0,
+        &weight,
+        rows,
+        cols,
+        &x,
+        &mut y_scalar,
+        &mut scratch,
+        &FeatureSet::empty(),
+    )
+    .unwrap();
+    assert_close_slice(&y_avx2, &y_scalar);
+}
+
+#[test]
+#[cfg(target_arch = "x86_64")]
+fn gemv_q8_0_avx2_matches_scalar_random() {
+    // Odd row counts and column counts that are multiples of
+    // 32 but not of 256 (3 and 5 blocks), plus the single-block
+    // case — the block structure leaves no tail to cover, so
+    // the variation is in block counts and row counts.
+    for (rows, cols) in [(1, 32), (3, 96), (5, 160), (2, 128), (7, 224), (4, 64)] {
+        check_avx2_vs_scalar_and_reference(
+            rows,
+            cols,
+            0x51ce_0001 + rows as u64 * 97 + cols as u64,
+        );
+    }
+}
+
+#[test]
+#[cfg(target_arch = "x86_64")]
+fn gemv_q8_0_avx2_matches_scalar_model_shapes() {
+    // The exact shapes the model uses: hidden 2048, FF 5632,
+    // vocab 32000; columns 2048/5632.
+    for (rows, cols) in [(2048, 2048), (5632, 2048), (2048, 5632), (32000, 2048)] {
+        check_avx2_vs_scalar_only(rows, cols, 0x51ce_0002 + rows as u64 * 31 + cols as u64);
+    }
+}
+
+#[test]
+#[cfg(target_arch = "x86_64")]
+fn gemv_q8_0_avx2_zero_sizes() {
+    // Zero rows: nothing to compute, empty output.
+    let mut y: Vec<f32> = vec![];
+    let mut scratch = vec![0.0_f32; 32];
+    quantized_gemv_avx2(DType::Q8_0, &[], 0, 32, &[0.0; 32], &mut y, &mut scratch).unwrap();
+    // Zero cols: every dot product is empty, so every output is 0.0.
+    let mut y = vec![9.0_f32; 2];
+    let mut scratch: Vec<f32> = vec![];
+    quantized_gemv_avx2(DType::Q8_0, &[], 2, 0, &[], &mut y, &mut scratch).unwrap();
+    assert_eq!(y, [0.0, 0.0]);
+}
+
+#[test]
+#[cfg(target_arch = "x86_64")]
+fn gemv_q8_0_avx2_rejects_bad_inputs() {
+    // The AVX2 wrapper validates exactly like `quantized_gemv`.
+    let weight_q8 = encode_q8_0(&[0.5_f32; 64]); // 2 rows x 32 cols
+    let x = [0.0_f32; 32];
+    let mut y = [0.0_f32; 2];
+    let mut scratch = [0.0_f32; 32];
+
+    // Quantized cols not a multiple of 32.
+    let err = quantized_gemv_avx2(
+        DType::Q8_0,
+        &weight_q8,
+        2,
+        31,
+        &x[..31],
+        &mut y,
+        &mut scratch,
+    )
+    .unwrap_err();
+    assert_eq!(
+        err,
+        QuantError::ColsNotMultipleOfBlock {
+            dtype: DType::Q8_0,
+            cols: 31,
+        }
+    );
+    // Unsupported dtype (F16 has a decoder but no GEMV path).
+    let err =
+        quantized_gemv_avx2(DType::F16, &weight_q8, 2, 32, &x, &mut y, &mut scratch).unwrap_err();
+    assert_eq!(
+        err,
+        QuantError::UnsupportedDtype {
+            dtype: DType::F16,
+            operation: "quantized_gemv",
+        }
+    );
+    // Scratch too short — still rejected even though the AVX2
+    // path itself does not write scratch.
+    let mut short = [0.0_f32; 16];
+    let err =
+        quantized_gemv_avx2(DType::Q8_0, &weight_q8, 2, 32, &x, &mut y, &mut short).unwrap_err();
+    assert_eq!(
+        err,
+        QuantError::LengthMismatch {
+            dtype: DType::Q8_0,
+            what: "scratch",
+            expected: 32,
+            got: 16,
+        }
+    );
+}
+
+#[test]
+fn dispatch_scalar_when_features_absent() {
+    // With no features — or with AVX2 but no FMA — the
+    // dispatched path is the scalar oracle: same accumulation
+    // order as the dequantize-then-`gemv` reference, so the
+    // outputs agree bitwise. This test runs on every target.
+    for features in [FeatureSet::empty(), FeatureSet::new(&["avx2"])] {
+        let mut rng = 0x51ce_0003_u64;
+        let values: Vec<f32> = (0..3 * 96).map(|_| rand_f32(&mut rng)).collect();
+        let weight = encode_q8_0(&values);
+        let x: Vec<f32> = (0..96).map(|_| rand_f32(&mut rng)).collect();
+        let mut y = vec![0.0_f32; 3];
+        let mut scratch = vec![0.0_f32; 96];
+        quantized_gemv_with_features(
+            DType::Q8_0,
+            &weight,
+            3,
+            96,
+            &x,
+            &mut y,
+            &mut scratch,
+            &features,
+        )
+        .unwrap();
+
+        let mut deq = vec![0.0_f32; 3 * 96];
+        dequantize(DType::Q8_0, &weight, &mut deq).unwrap();
+        let mut y_ref = vec![0.0_f32; 3];
+        rci_kernels::gemv(3, 96, &deq, &x, &mut y_ref, 1.0, 0.0).unwrap();
+        assert_eq!(y, y_ref, "features {features:?} must take the scalar path");
+    }
+}
+
+#[test]
+#[cfg(target_arch = "x86_64")]
+fn dispatch_selects_avx2_on_this_machine() {
+    // Machine-specific, like the Slice 2 dispatch test: this
+    // machine's usable features include avx2+fma.
+    let features = FeatureSet::detect();
+    assert!(features.has("avx2"), "this machine must have usable avx2");
+    assert!(features.has("fma"), "this machine must have usable fma");
+
+    // The public entry point takes the AVX2 kernel: its output
+    // is bitwise identical to the direct AVX2 call (same code,
+    // same order), while the forced-scalar call matches the
+    // reference bitwise (same order as the scalar oracle).
+    let mut rng = 0x51ce_0004_u64;
+    let values: Vec<f32> = (0..5 * 128).map(|_| rand_f32(&mut rng)).collect();
+    let weight = encode_q8_0(&values);
+    let x: Vec<f32> = (0..128).map(|_| rand_f32(&mut rng)).collect();
+    let mut y_public = vec![0.0_f32; 5];
+    let mut y_direct = vec![0.0_f32; 5];
+    let mut y_scalar = vec![0.0_f32; 5];
+    let mut scratch = vec![0.0_f32; 128];
+    quantized_gemv(
+        DType::Q8_0,
+        &weight,
+        5,
+        128,
+        &x,
+        &mut y_public,
+        &mut scratch,
+    )
+    .unwrap();
+    quantized_gemv_avx2(
+        DType::Q8_0,
+        &weight,
+        5,
+        128,
+        &x,
+        &mut y_direct,
+        &mut scratch,
+    )
+    .unwrap();
+    quantized_gemv_with_features(
+        DType::Q8_0,
+        &weight,
+        5,
+        128,
+        &x,
+        &mut y_scalar,
+        &mut scratch,
+        &FeatureSet::empty(),
+    )
+    .unwrap();
+    assert_eq!(
+        y_public, y_direct,
+        "public quantized_gemv must run the AVX2 kernel on this machine"
+    );
+    assert_close_slice(&y_public, &y_scalar);
+}
+
+// ---------------------------------------------------------------------
+// M3 Slice 4: NEON Q8_0 GEMV vs the scalar quantized GEMV (oracle)
+// ---------------------------------------------------------------------
+
+/// Tolerance: 1e-4 relative to the scalar result's magnitude,
+/// floored at 1.0 — the M3 plan tolerance, same convention as
+/// the Slice 2 AVX2 tests. NEON only reorders accumulation, so
+/// differences must stay within this bound.
+#[cfg(target_arch = "aarch64")]
+fn assert_close_slice_neon(actual: &[f32], expected: &[f32]) {
+    assert_eq!(actual.len(), expected.len());
+    for (i, (&a, &e)) in actual.iter().zip(expected.iter()).enumerate() {
+        let allowed = 1e-4 * e.abs().max(1.0);
+        assert!(
+            (a - e).abs() <= allowed,
+            "index {i}: NEON {a} vs scalar {e}: diff {} exceeds allowed {allowed}",
+            (a - e).abs()
+        );
+    }
+}
+
+/// Run the NEON Q8_0 GEMV and the forced-scalar quantized GEMV on
+/// the same random weight, and check the NEON result against both
+/// the scalar oracle and the dequantize-then-`gemv` reference.
+/// The full-tensor reference needs a `rows * cols` F32 buffer,
+/// so callers with model shapes use
+/// [`check_neon_vs_scalar_only`] instead.
+#[cfg(target_arch = "aarch64")]
+fn check_neon_vs_scalar_and_reference(rows: usize, cols: usize, seed: u64) {
+    let mut rng = seed;
+    let values: Vec<f32> = (0..rows * cols).map(|_| rand_f32(&mut rng)).collect();
+    let weight = encode_q8_0(&values);
+    let x: Vec<f32> = (0..cols).map(|_| rand_f32(&mut rng)).collect();
+
+    let mut y_neon = vec![0.0_f32; rows];
+    let mut y_scalar = vec![0.0_f32; rows];
+    let mut scratch = vec![0.0_f32; cols];
+    quantized_gemv_q8_0_neon(&weight, rows, cols, &x, &mut y_neon).unwrap();
+    quantized_gemv_with_features(
+        DType::Q8_0,
+        &weight,
+        rows,
+        cols,
+        &x,
+        &mut y_scalar,
+        &mut scratch,
+        &FeatureSet::empty(),
+    )
+    .unwrap();
+    assert_close_slice_neon(&y_neon, &y_scalar);
+
+    let mut deq = vec![0.0_f32; rows * cols];
+    dequantize(DType::Q8_0, &weight, &mut deq).unwrap();
+    let mut y_ref = vec![0.0_f32; rows];
+    rci_kernels::gemv(rows, cols, &deq, &x, &mut y_ref, 1.0, 0.0).unwrap();
+    assert_close_slice_neon(&y_neon, &y_ref);
+}
+
+/// As [`check_neon_vs_scalar_and_reference`], but without the
+/// full-tensor reference — for the model shapes, where the
+/// reference would need a `rows * cols` F32 copy.
+#[cfg(target_arch = "aarch64")]
+fn check_neon_vs_scalar_only(rows: usize, cols: usize, seed: u64) {
+    let mut rng = seed;
+    let values: Vec<f32> = (0..rows * cols).map(|_| rand_f32(&mut rng)).collect();
+    let weight = encode_q8_0(&values);
+    let x: Vec<f32> = (0..cols).map(|_| rand_f32(&mut rng)).collect();
+
+    let mut y_neon = vec![0.0_f32; rows];
+    let mut y_scalar = vec![0.0_f32; rows];
+    let mut scratch = vec![0.0_f32; cols];
+    quantized_gemv_q8_0_neon(&weight, rows, cols, &x, &mut y_neon).unwrap();
+    quantized_gemv_with_features(
+        DType::Q8_0,
+        &weight,
+        rows,
+        cols,
+        &x,
+        &mut y_scalar,
+        &mut scratch,
+        &FeatureSet::empty(),
+    )
+    .unwrap();
+    assert_close_slice_neon(&y_neon, &y_scalar);
+}
+
+#[test]
+#[cfg(target_arch = "aarch64")]
+fn gemv_q8_0_neon_matches_scalar_random() {
+    // Odd row counts and column counts that are multiples of
+    // 32 but not of 256 (3 and 5 blocks), plus the single-block
+    // case — the block structure leaves no tail to cover, so
+    // the variation is in block counts and row counts.
+    for (rows, cols) in [(1, 32), (3, 96), (5, 160), (2, 128), (7, 224), (4, 64)] {
+        check_neon_vs_scalar_and_reference(
+            rows,
+            cols,
+            0x51ce_1001 + rows as u64 * 97 + cols as u64,
+        );
+    }
+}
+
+#[test]
+#[cfg(target_arch = "aarch64")]
+fn gemv_q8_0_neon_matches_scalar_model_shapes() {
+    // The exact shapes the model uses: hidden 2048, FF 5632,
+    // vocab 32000; columns 2048/5632 — same shapes as the
+    // Slice 3 AVX2 model-shape test.
+    for (rows, cols) in [(2048, 2048), (5632, 2048), (2048, 5632), (32000, 2048)] {
+        check_neon_vs_scalar_only(rows, cols, 0x51ce_1002 + rows as u64 * 31 + cols as u64);
+    }
+}
+
+#[test]
+#[cfg(target_arch = "aarch64")]
+fn gemv_q8_0_neon_zero_sizes() {
+    // Zero rows: nothing to compute, empty output.
+    let mut y: Vec<f32> = vec![];
+    quantized_gemv_q8_0_neon(&[], 0, 32, &[0.0; 32], &mut y).unwrap();
+    // Zero cols: every dot product is empty, so every output is 0.0.
+    let mut y = vec![9.0_f32; 2];
+    quantized_gemv_q8_0_neon(&[], 2, 0, &[], &mut y).unwrap();
+    assert_eq!(y, [0.0, 0.0]);
+}
+
+#[test]
+#[cfg(target_arch = "aarch64")]
+fn gemv_q8_0_neon_rejects_bad_inputs() {
+    // The NEON wrapper validates exactly like `quantized_gemv`
+    // for Q8_0 (it takes no dtype and no scratch).
+    let weight_q8 = encode_q8_0(&[0.5_f32; 64]); // 2 rows x 32 cols
+    let x = [0.0_f32; 32];
+    let mut y = [0.0_f32; 2];
+
+    // Quantized cols not a multiple of 32.
+    let err = quantized_gemv_q8_0_neon(&weight_q8, 2, 31, &x[..31], &mut y).unwrap_err();
+    assert_eq!(
+        err,
+        QuantError::ColsNotMultipleOfBlock {
+            dtype: DType::Q8_0,
+            cols: 31,
+        }
+    );
+    // Weight too short for the row count.
+    let err = quantized_gemv_q8_0_neon(&weight_q8, 3, 32, &x, &mut y).unwrap_err();
+    assert_eq!(
+        err,
+        QuantError::LengthMismatch {
+            dtype: DType::Q8_0,
+            what: "weight data",
+            expected: 102,
+            got: 68,
+        }
+    );
+    // Input vector too short.
+    let err = quantized_gemv_q8_0_neon(&weight_q8, 2, 32, &x[..16], &mut y).unwrap_err();
+    assert_eq!(
+        err,
+        QuantError::LengthMismatch {
+            dtype: DType::Q8_0,
+            what: "input vector",
+            expected: 32,
+            got: 16,
+        }
+    );
+    // Output vector too short.
+    let mut y1 = [0.0_f32; 1];
+    let err = quantized_gemv_q8_0_neon(&weight_q8, 2, 32, &x, &mut y1).unwrap_err();
+    assert_eq!(
+        err,
+        QuantError::LengthMismatch {
+            dtype: DType::Q8_0,
+            what: "output vector",
+            expected: 2,
+            got: 1,
+        }
+    );
+}
+
+#[test]
+#[cfg(target_arch = "aarch64")]
+fn dispatch_selects_neon_on_aarch64() {
+    // Machine-specific, like the Slice 3 dispatch test: this
+    // machine's usable features include neon.
+    let features = FeatureSet::detect();
+    assert!(features.has("neon"), "AArch64 must have usable neon");
+
+    // The public entry point takes the NEON kernel: its output
+    // is bitwise identical to the direct NEON call (same code,
+    // same order), while the forced-scalar call matches within
+    // the M3 tolerance.
+    let mut rng = 0x51ce_1004_u64;
+    let values: Vec<f32> = (0..5 * 128).map(|_| rand_f32(&mut rng)).collect();
+    let weight = encode_q8_0(&values);
+    let x: Vec<f32> = (0..128).map(|_| rand_f32(&mut rng)).collect();
+    let mut y_public = vec![0.0_f32; 5];
+    let mut y_direct = vec![0.0_f32; 5];
+    let mut y_scalar = vec![0.0_f32; 5];
+    let mut scratch = vec![0.0_f32; 128];
+    quantized_gemv(
+        DType::Q8_0,
+        &weight,
+        5,
+        128,
+        &x,
+        &mut y_public,
+        &mut scratch,
+    )
+    .unwrap();
+    quantized_gemv_q8_0_neon(&weight, 5, 128, &x, &mut y_direct).unwrap();
+    quantized_gemv_with_features(
+        DType::Q8_0,
+        &weight,
+        5,
+        128,
+        &x,
+        &mut y_scalar,
+        &mut scratch,
+        &FeatureSet::empty(),
+    )
+    .unwrap();
+    assert_eq!(
+        y_public, y_direct,
+        "public quantized_gemv must run the NEON kernel on AArch64"
+    );
+    assert_close_slice_neon(&y_public, &y_scalar);
+}
+
+#[test]
+#[cfg(not(target_arch = "aarch64"))]
+fn dispatch_neon_not_selected_off_aarch64() {
+    // The NEON branch is AArch64-only: even a feature set that
+    // claims `neon` must take the scalar path off AArch64, so
+    // the output agrees bitwise with the dequantize-then-`gemv`
+    // reference (same accumulation order as the scalar oracle).
+    // This runs on x86-64 (and any other non-AArch64 target).
+    let features = FeatureSet::new(&["neon"]);
+    let mut rng = 0x51ce_1005_u64;
+    let values: Vec<f32> = (0..3 * 96).map(|_| rand_f32(&mut rng)).collect();
+    let weight = encode_q8_0(&values);
+    let x: Vec<f32> = (0..96).map(|_| rand_f32(&mut rng)).collect();
+    let mut y = vec![0.0_f32; 3];
+    let mut scratch = vec![0.0_f32; 96];
+    quantized_gemv_with_features(
+        DType::Q8_0,
+        &weight,
+        3,
+        96,
+        &x,
+        &mut y,
+        &mut scratch,
+        &features,
+    )
+    .unwrap();
+
+    let mut deq = vec![0.0_f32; 3 * 96];
+    dequantize(DType::Q8_0, &weight, &mut deq).unwrap();
+    let mut y_ref = vec![0.0_f32; 3];
+    rci_kernels::gemv(3, 96, &deq, &x, &mut y_ref, 1.0, 0.0).unwrap();
+    assert_eq!(y, y_ref, "neon must not be selected off AArch64");
 }

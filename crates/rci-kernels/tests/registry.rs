@@ -39,22 +39,32 @@ fn ineligible_optimized_candidate_is_never_selected() {
         registry.select(KernelOp::Gemm, &none).unwrap().name,
         "gemm-scalar"
     );
-    // Even with every feature, the optimized candidates are
-    // not in this build, so scalar still wins — and the
-    // report must say why.
+    // With every feature, the AVX-512 GEMM is selected on
+    // x86-64 (M3 Slice 5: gemm-avx512, priority 20, outranks
+    // gemm-avx2's 10) — and with avx512vl missing it must
+    // fall back to gemm-avx2 and the report must say why
+    // gemm-avx512 was not selected.
     let all = all_features();
     let selected = registry.select(KernelOp::Gemm, &all).unwrap();
+    #[cfg(target_arch = "x86_64")]
+    assert_eq!(selected.name, "gemm-avx512");
+    // M3 Slice 4: on AArch64 the NEON GEMM is selected
+    // instead; elsewhere the scalar GEMM still wins.
+    #[cfg(target_arch = "aarch64")]
+    assert_eq!(selected.name, "gemm-neon");
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     assert_eq!(selected.name, "gemm-scalar");
-    let report = registry.report(&all);
-    let gemm_avx2 = report
+    let partial = FeatureSet::new(&["avx2", "fma", "avx512f", "avx512bw"]);
+    let report = registry.report(&partial);
+    let gemm_avx512 = report
         .entries
         .iter()
-        .find(|e| e.candidate == "gemm-avx2")
+        .find(|e| e.candidate == "gemm-avx512")
         .unwrap();
-    assert!(!gemm_avx2.eligible);
+    assert!(!gemm_avx512.eligible);
     assert_eq!(
-        gemm_avx2.reason.as_deref(),
-        Some("implementation not in this build")
+        gemm_avx512.reason.as_deref(),
+        Some("missing features: avx512vl")
     );
 }
 
@@ -62,12 +72,15 @@ fn ineligible_optimized_candidate_is_never_selected() {
 fn missing_features_make_a_candidate_ineligible() {
     let mut registry = Registry::default_registry();
     // A real, available AVX2 candidate registered by hand.
+    // Priority 11 so it outranks the built-in dot-avx2
+    // (priority 10) when both are eligible; the point of
+    // this test is feature eligibility, not tie-breaking.
     registry.register(KernelCandidate {
         op: KernelOp::Dot,
         name: "dot-avx2-test",
         backend: KernelBackend::Avx2,
         requires: &["avx2", "fma"],
-        priority: 10,
+        priority: 11,
         available: true,
     });
     // With avx2 but no fma, it must not be selected.
@@ -171,25 +184,66 @@ fn dispatch_runs_the_scalar_implementation() {
 }
 
 #[test]
-fn detected_features_select_scalar_on_this_machine() {
-    // No optimized kernel is implemented yet — detection must
-    // not claim one, whatever the machine offers.
+fn detected_features_select_avx2_on_x86_64() {
+    // M3 Slice 2: AVX2 kernels are implemented, so detection
+    // must select them on this x86-64 machine — and must
+    // never claim one on a machine without the features.
     let registry = Registry::default_registry();
     let features = FeatureSet::detect();
-    for op in KernelOp::ALL {
-        assert_eq!(
-            registry.select_or_scalar(op, &features).backend,
-            KernelBackend::Scalar
-        );
-    }
-    let text = registry.report(&features).to_text();
-    assert!(text.contains("gemm: gemm-scalar (Scalar)"));
-    // x86-64 only: this machine has AVX2/AVX-512, and the
-    // report must still list the AVX-512 descriptor as
-    // not selected (implementation not in this build).
     #[cfg(target_arch = "x86_64")]
     {
         assert!(features.has("avx2"));
+        assert!(features.has("fma"));
+        for op in [KernelOp::Dot, KernelOp::Gemv, KernelOp::RmsNorm] {
+            assert_eq!(
+                registry.select_or_scalar(op, &features).backend,
+                KernelBackend::Avx2,
+                "op {op:?}"
+            );
+        }
+        // GEMM selects AVX-512 on this machine (priority 20
+        // outranks AVX2's 10; M3 Slice 5 wiring).
+        assert_eq!(
+            registry.select_or_scalar(KernelOp::Gemm, &features).backend,
+            KernelBackend::Avx512,
+            "op Gemm"
+        );
+        let text = registry.report(&features).to_text();
+        assert!(text.contains("gemm: gemm-avx512 (Avx512)"));
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        // M3 Slice 4: NEON kernels are implemented, so
+        // detection must select them on AArch64 — and must
+        // never claim one on a machine without the feature.
+        assert!(features.has("neon"));
+        for op in [
+            KernelOp::Dot,
+            KernelOp::Gemv,
+            KernelOp::Gemm,
+            KernelOp::RmsNorm,
+        ] {
+            assert_eq!(
+                registry.select_or_scalar(op, &features).backend,
+                KernelBackend::Neon,
+                "op {op:?}"
+            );
+        }
+        let text = registry.report(&features).to_text();
+        assert!(text.contains("gemm: gemm-neon (Neon)"));
+        // The AVX-512 descriptor is still not implemented,
+        // so the report must still list it as not selected.
         assert!(text.contains("gemm-avx512"));
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        for op in KernelOp::ALL {
+            assert_eq!(
+                registry.select_or_scalar(op, &features).backend,
+                KernelBackend::Scalar
+            );
+        }
+        let text = registry.report(&features).to_text();
+        assert!(text.contains("gemm: gemm-scalar (Scalar)"));
     }
 }
