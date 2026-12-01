@@ -1,0 +1,19 @@
+[package]
+name = "rci-tensor"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Tensor metadata, shapes, strides, views."
+
+[dependencies]
+bytemuck.workspace = true
+half.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+proptest = "1"
+
+[lints]
+workspace = true

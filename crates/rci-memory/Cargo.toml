@@ -1,0 +1,20 @@
+[package]
+name = "rci-memory"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "mmap, arenas, workspaces and memory planning."
+
+[dependencies]
+memmap2.workspace = true
+rci-hardware.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+proptest = "1"
+tempfile = "3"
+
+[lints]
+workspace = true

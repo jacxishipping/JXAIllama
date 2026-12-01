@@ -1,0 +1,15 @@
+[package]
+name = "rci-model"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Model metadata and architecture registry."
+
+[dependencies]
+rci-core.workspace = true
+rci-tensor.workspace = true
+rci-gguf.workspace = true
+
+[lints]
+workspace = true

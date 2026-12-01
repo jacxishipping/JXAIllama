@@ -1,0 +1,20 @@
+[package]
+name = "rci-kernels"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Scalar and architecture-specific kernels."
+
+[dependencies]
+rci-hardware.workspace = true
+rci-tensor.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+approx = "0.5"
+proptest = "1"
+
+[lints]
+workspace = true

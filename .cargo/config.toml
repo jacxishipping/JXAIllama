@@ -1,0 +1,17 @@
+# No target-specific linker overrides yet.
+# AArch64 native testing is documented in docs/PORTABILITY.md.
+
+# Cross-linking for AArch64: the host `cc` cannot link
+# AArch64 objects (it fails on the Cortex-A53 erratum flag
+# rustc passes for this target). Use the cross GCC from
+# the `gcc-aarch64-linux-gnu` package, which also provides
+# the AArch64 sysroot libraries the linker needs.
+#
+# Tests run under qemu-user: `qemu-aarch64` with the cross
+# sysroot as its library prefix, so AArch64 test binaries
+# actually execute on this x86-64 machine. This is
+# emulation, not native hardware — record it as such in
+# reports, never as native ARM results.
+[target.aarch64-unknown-linux-gnu]
+linker = "aarch64-linux-gnu-gcc"
+runner = ["qemu-aarch64", "-L", "/usr/aarch64-linux-gnu"]

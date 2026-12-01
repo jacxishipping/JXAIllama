@@ -1,0 +1,25 @@
+[package]
+name = "rci-bench"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Independent benchmark runner and reports."
+
+[dependencies]
+rci-core.workspace = true
+rci-hardware.workspace = true
+rci-kernels.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+clap.workspace = true
+
+[dev-dependencies]
+criterion = "0.5"
+
+[lints]
+workspace = true
+
+[[bench]]
+name = "kernels"
+harness = false
