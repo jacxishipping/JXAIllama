@@ -3,11 +3,15 @@
 //! greedy-generate a completion, and decode the result.
 //!
 //! Usage:
-//! `cargo run --release -p rci-model --example tinyllama -- [model.gguf] [prompt] [max_new_tokens]`
+//! `cargo run --release -p rci-model --example tinyllama -- [model.gguf] [prompt] [max_new_tokens] [--chat]`
 //!
 //! Defaults: model `models/tinyllama-1.1b-chat-v1.0.Q8_0.gguf`
 //! (relative to the workspace root), prompt
 //! `"What is the capital of France?"`, 32 new tokens.
+//! With `--chat`, the prompt is framed as a single user
+//! turn with the model's `tokenizer.chat_template`
+//! (`<|user|>\n…</s>\n<|assistant|>`); without it the
+//! prompt is encoded as raw text, exactly as before.
 //! The model file is not committed to git; download it first
 //! (see `docs/M2_PLAN.md` slice 1) or pass a path to a
 //! compatible TinyLlama Q8_0/Q4_0 GGUF file.
@@ -18,19 +22,20 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use rci_model::{GenerationConfig, LlamaConfig, LlamaModel};
-use rci_tokenizer::{LlamaTokenizer, Tokenizer};
+use rci_tokenizer::{ChatMessage, ChatTemplate, LlamaTokenizer, Tokenizer};
 
 fn main() -> ExitCode {
-    let args: Vec<String> = env::args().collect();
+    let chat = env::args().any(|arg| arg == "--chat");
+    let args: Vec<String> = env::args().skip(1).filter(|arg| arg != "--chat").collect();
     let model_path = args
-        .get(1)
+        .first()
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("models/tinyllama-1.1b-chat-v1.0.Q8_0.gguf"));
     let prompt = args
-        .get(2)
+        .get(1)
         .cloned()
         .unwrap_or_else(|| "What is the capital of France?".to_string());
-    let max_new_tokens: usize = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(32);
+    let max_new_tokens: usize = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(32);
 
     if !model_path.exists() {
         eprintln!(
@@ -42,7 +47,7 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     }
 
-    match run(&model_path, &prompt, max_new_tokens) {
+    match run(&model_path, &prompt, max_new_tokens, chat) {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
             eprintln!("error: {message}");
@@ -51,7 +56,7 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(model_path: &Path, prompt: &str, max_new_tokens: usize) -> Result<(), String> {
+fn run(model_path: &Path, prompt: &str, max_new_tokens: usize, chat: bool) -> Result<(), String> {
     let started = Instant::now();
     let model = LlamaModel::load(model_path, LlamaConfig::default())
         .map_err(|e| format!("failed to load model '{}': {e}", model_path.display()))?;
@@ -69,8 +74,23 @@ fn run(model_path: &Path, prompt: &str, max_new_tokens: usize) -> Result<(), Str
     let tokenizer =
         LlamaTokenizer::from_gguf(&gguf).map_err(|e| format!("failed to build tokenizer: {e}"))?;
 
+    // In chat mode the prompt is a single user turn, framed
+    // by the model's own chat template; otherwise it is
+    // encoded as raw text, as before.
+    let prompt_text = if chat {
+        let template = ChatTemplate::from_gguf(&gguf)
+            .map_err(|e| format!("failed to read chat template: {e}"))?;
+        let rendered = template
+            .apply(&[ChatMessage::user(prompt)], true)
+            .map_err(|e| format!("failed to render chat prompt: {e}"))?;
+        println!("rendered prompt: {rendered:?}");
+        rendered
+    } else {
+        prompt.to_string()
+    };
+
     let tokens = tokenizer
-        .encode(prompt)
+        .encode(&prompt_text)
         .map_err(|e| format!("failed to encode prompt: {e}"))?;
     println!("prompt: {prompt:?}");
     println!("prompt tokens ({}): {tokens:?}", tokens.len());

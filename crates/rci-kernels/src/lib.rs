@@ -29,7 +29,7 @@ pub mod rmsnorm;
 pub use avx2::{dot_avx2, gemm_avx2, gemv_avx2, rmsnorm_avx2};
 #[cfg(target_arch = "x86_64")]
 pub use avx512::gemm_avx512;
-pub use elementwise::{add, add_in_place, mul, scale, sigmoid, silu};
+pub use elementwise::{add, add_in_place, mul, scale, sigmoid, silu, silu_mul};
 pub use error::KernelError;
 pub use gemm::{GemmDims, gemm, gemm_tensors, gemv};
 #[cfg(target_arch = "aarch64")]

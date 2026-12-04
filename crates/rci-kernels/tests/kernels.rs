@@ -1,7 +1,7 @@
 use approx::assert_relative_eq;
 use rci_kernels::{
     GemmDims, add, dot, gemm, gemm_tensors, gemv, mul, rmsnorm, rmsnorm_rows, scale, sigmoid, silu,
-    sum,
+    silu_mul, sum,
 };
 use rci_tensor::{DType, Tensor, TensorDesc, TensorShape};
 
@@ -43,6 +43,28 @@ fn sigmoid_and_silu_fixtures() {
     approx_eq(&out, &[0.5, 0.7310586, 0.26894143], 1e-6);
     silu(&[0.0, 1.0, -1.0], &mut out).unwrap();
     approx_eq(&out, &[0.0, 0.7310586, -0.26894143], 1e-6);
+}
+
+#[test]
+fn silu_mul_matches_silu_then_mul() {
+    // Fused SwiGLU gate (M5 Slice 4): one pass, same result
+    // as `silu` followed by `mul`, including in-place use.
+    let gate = [0.0_f32, 1.0, -1.0, 2.0, -2.0];
+    let up = [1.0_f32, 2.0, 3.0, 0.5, -0.5];
+    let mut fused = gate;
+    silu_mul(&mut fused, &up).unwrap();
+    let mut tmp = [0.0_f32; 5];
+    silu(&gate, &mut tmp).unwrap();
+    let mut want = [0.0_f32; 5];
+    mul(&tmp, &up, &mut want).unwrap();
+    approx_eq(&fused, &want, 1e-6);
+    // Length mismatches are errors.
+    let mut short = [0.0_f32; 4];
+    assert!(silu_mul(&mut short, &up).is_err());
+    assert!(silu_mul(&mut fused, &up[..4]).is_err());
+    // Empty inputs are a no-op.
+    let mut empty: [f32; 0] = [];
+    silu_mul(&mut empty, &[]).unwrap();
 }
 
 #[test]

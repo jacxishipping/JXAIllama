@@ -23,6 +23,10 @@
 //! `gemm_avx512` matches the currently dispatched GEMM
 //! (AVX2 on this machine) within tolerance.
 
+// The whole file is x86-64-only (every test is cfg-gated
+// there), so the imports and helpers are gated too —
+// otherwise AArch64 clippy reports them as unused.
+#[cfg(target_arch = "x86_64")]
 use rci_kernels::{FeatureSet, GemmCall, GemmDims, Registry, gemm};
 
 #[cfg(target_arch = "x86_64")]
@@ -30,6 +34,7 @@ use rci_kernels::gemm_avx512;
 
 /// Deterministic pseudo-random values in [-1, 1); no new
 /// dev-dependency, same sequence on every run.
+#[cfg(target_arch = "x86_64")]
 fn rand_vec(len: usize, seed: u64) -> Vec<f32> {
     let mut state = seed;
     (0..len)
@@ -45,6 +50,7 @@ fn rand_vec(len: usize, seed: u64) -> Vec<f32> {
 
 /// Tolerance: 1e-4 relative to the scalar result's
 /// magnitude, floored at 1.0 (see the module docs).
+#[cfg(target_arch = "x86_64")]
 fn assert_close_slice(actual: &[f32], expected: &[f32]) {
     assert_eq!(actual.len(), expected.len());
     for (i, (&a, &e)) in actual.iter().zip(expected.iter()).enumerate() {

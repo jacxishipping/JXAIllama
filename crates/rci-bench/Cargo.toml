@@ -8,8 +8,14 @@ description = "Independent benchmark runner and reports."
 
 [dependencies]
 rci-core.workspace = true
+rci-gguf.workspace = true
 rci-hardware.workspace = true
 rci-kernels.workspace = true
+rci-model.workspace = true
+rci-quant.workspace = true
+rci-tensor.workspace = true
+rci-tokenizer.workspace = true
+half.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 clap.workspace = true

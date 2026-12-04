@@ -10,6 +10,7 @@ description = "Attention implementations and KV cache."
 rci-core.workspace = true
 rci-tensor.workspace = true
 rci-kernels.workspace = true
+rci-memory.workspace = true
 
 [lints]
 workspace = true

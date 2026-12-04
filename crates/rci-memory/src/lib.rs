@@ -13,6 +13,7 @@ pub mod admission;
 pub mod arena;
 pub mod buffer;
 pub mod error;
+pub mod kv_blocks;
 pub mod metrics;
 pub mod mmap;
 pub mod planner;
@@ -22,6 +23,7 @@ pub use admission::{LoadEstimate, check_admission, estimate, system_available_by
 pub use arena::{Arena, ArenaHandle};
 pub use buffer::{AlignedBuffer, MAX_ALIGNMENT, align_up, check_alignment};
 pub use error::MemoryError;
+pub use kv_blocks::{BlockId, KV_BLOCK_POSITIONS, KvBlockPool};
 pub use metrics::{MemoryMetrics, MemorySnapshot};
 pub use mmap::MappedFile;
 pub use planner::{MemoryPlan, MemoryPlanner, PlannedAllocation, PlannerError};

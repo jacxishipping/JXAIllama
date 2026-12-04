@@ -20,42 +20,38 @@
 use half::f16;
 use rci_tensor::DType;
 
+use crate::descriptor::{descriptor, descriptor_or_error};
 use crate::error::QuantError;
 
 /// Elements per block for the ggml quantized types (Q8_0, Q4_0).
-pub const BLOCK_ELEMENTS: usize = 32;
+///
+/// Defined in [`crate::descriptor`]; re-exported here so
+/// existing users of `crate::decode::BLOCK_ELEMENTS` keep
+/// working.
+pub use crate::descriptor::BLOCK_ELEMENTS;
 
 /// Encoded bytes per Q8_0 block (2-byte F16 scale + 32 int8).
-pub const Q8_0_BLOCK_BYTES: usize = 34;
+pub use crate::descriptor::Q8_0_BLOCK_BYTES;
 
 /// Encoded bytes per Q4_0 block (2-byte F16 scale + 16 packed nibble bytes).
-pub const Q4_0_BLOCK_BYTES: usize = 18;
+pub use crate::descriptor::Q4_0_BLOCK_BYTES;
 
 /// Encoded byte count for `num_elements` elements of `dtype`.
 ///
-/// Returns `None` when the dtype has no decoder here (anything other
-/// than F32, F16, Q8_0, Q4_0), when a quantized element count is not
-/// a whole number of 32-element blocks, or when the byte count would
+/// Returns `None` when the dtype has no descriptor here
+/// (anything other than F32, F16, Q8_0, Q4_0 — see
+/// [`crate::descriptor`]), when an element count is not a
+/// whole number of blocks, or when the byte count would
 /// overflow `usize`.
 #[must_use]
 pub fn encoded_bytes(dtype: DType, num_elements: usize) -> Option<usize> {
-    match dtype {
-        DType::F32 => num_elements.checked_mul(4),
-        DType::F16 => num_elements.checked_mul(2),
-        DType::Q8_0 | DType::Q4_0 => {
-            if !num_elements.is_multiple_of(BLOCK_ELEMENTS) {
-                return None;
-            }
-            let block_bytes = match dtype {
-                DType::Q8_0 => Q8_0_BLOCK_BYTES,
-                _ => Q4_0_BLOCK_BYTES,
-            };
-            num_elements
-                .checked_div(BLOCK_ELEMENTS)
-                .and_then(|blocks| blocks.checked_mul(block_bytes))
-        }
-        _ => None,
+    let desc = descriptor(dtype)?;
+    if !num_elements.is_multiple_of(desc.block_elements) {
+        return None;
     }
+    num_elements
+        .checked_div(desc.block_elements)
+        .and_then(|blocks| blocks.checked_mul(desc.block_bytes))
 }
 
 /// Encoded byte count for one row of `cols` elements of `dtype`.
@@ -68,38 +64,36 @@ pub fn row_bytes(dtype: DType, cols: usize) -> Option<usize> {
     encoded_bytes(dtype, cols)
 }
 
-/// Validate the lengths for decoding one quantized dtype.
+/// Validate the lengths for decoding one dtype.
 ///
-/// Returns the number of whole blocks. `data` must be a whole number
-/// of blocks and exactly the bytes for `out_len` elements; `out_len`
-/// must itself be a whole number of blocks.
-fn check_quant_lengths(
-    dtype: DType,
-    block_bytes: usize,
-    data: &[u8],
-    out_len: usize,
-) -> Result<usize, QuantError> {
-    if !out_len.is_multiple_of(BLOCK_ELEMENTS) {
+/// Returns the number of whole blocks. `data` must be a
+/// whole number of blocks and exactly the bytes for
+/// `out_len` elements; `out_len` must itself be a whole
+/// number of blocks. Layouts come from the dtype's
+/// [`crate::descriptor::QuantDescriptor`].
+fn check_quant_lengths(dtype: DType, data: &[u8], out_len: usize) -> Result<usize, QuantError> {
+    let desc = descriptor_or_error(dtype, "dequantize")?;
+    if !out_len.is_multiple_of(desc.block_elements) {
         return Err(QuantError::InvalidBlockSize {
             dtype,
             what: "output elements",
             got: out_len,
-            block_size: BLOCK_ELEMENTS,
+            block_size: desc.block_elements,
         });
     }
-    if !data.len().is_multiple_of(block_bytes) {
+    if !data.len().is_multiple_of(desc.block_bytes) {
         return Err(QuantError::InvalidBlockSize {
             dtype,
             what: "encoded data",
             got: data.len(),
-            block_size: block_bytes,
+            block_size: desc.block_bytes,
         });
     }
-    let blocks = out_len / BLOCK_ELEMENTS;
+    let blocks = out_len / desc.block_elements;
     // `blocks * block_bytes` cannot overflow in practice (both are
     // bounded by the caller's slices), but never panic on it:
     // saturate and let the length check below report the mismatch.
-    let expected = blocks.saturating_mul(block_bytes);
+    let expected = blocks.saturating_mul(desc.block_bytes);
     if data.len() != expected {
         return Err(QuantError::LengthMismatch {
             dtype,
@@ -122,7 +116,7 @@ fn block_scale(block: &[u8]) -> f32 {
 /// `out` must hold a whole number of 32-element blocks and exactly
 /// match `data` in block count.
 pub fn dequantize_q8_0(data: &[u8], out: &mut [f32]) -> Result<(), QuantError> {
-    check_quant_lengths(DType::Q8_0, Q8_0_BLOCK_BYTES, data, out.len())?;
+    check_quant_lengths(DType::Q8_0, data, out.len())?;
     for (out_block, block) in out
         .chunks_mut(BLOCK_ELEMENTS)
         .zip(data.as_chunks::<Q8_0_BLOCK_BYTES>().0)
@@ -142,7 +136,7 @@ pub fn dequantize_q8_0(data: &[u8], out: &mut [f32]) -> Result<(), QuantError> {
 /// of 32-element blocks and exactly match `data` in block count.
 /// Element `i` decodes to `scale * (nibble[i] - 8)`.
 pub fn dequantize_q4_0(data: &[u8], out: &mut [f32]) -> Result<(), QuantError> {
-    check_quant_lengths(DType::Q4_0, Q4_0_BLOCK_BYTES, data, out.len())?;
+    check_quant_lengths(DType::Q4_0, data, out.len())?;
     for (out_block, block) in out
         .chunks_mut(BLOCK_ELEMENTS)
         .zip(data.as_chunks::<Q4_0_BLOCK_BYTES>().0)

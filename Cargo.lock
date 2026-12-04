@@ -748,6 +748,7 @@ version = "0.1.0"
 dependencies = [
  "rci-core",
  "rci-kernels",
+ "rci-memory",
  "rci-tensor",
 ]
 
@@ -757,9 +758,15 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "criterion",
+ "half",
  "rci-core",
+ "rci-gguf",
  "rci-hardware",
  "rci-kernels",
+ "rci-model",
+ "rci-quant",
+ "rci-tensor",
+ "rci-tokenizer",
  "serde",
  "serde_json",
 ]
@@ -838,6 +845,7 @@ dependencies = [
  "half",
  "rci-kernels",
  "rci-tensor",
+ "serde_json",
  "thiserror",
 ]
 

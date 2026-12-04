@@ -1,7 +1,7 @@
 //! `rci-bench` command line: repeatable benchmark runs.
 //!
 //! Usage:
-//!   rci-bench run [--workload all|gemm|gemv|dot|rmsnorm|add] [--warmup N] [--runs N] [--output report.json]
+//!   rci-bench run [--workload all|gemm|gemv|dot|rmsnorm|add|qgemm|qdot|qgemv|prefill] [--warmup N] [--runs N] [--output report.json]
 //!   rci-bench env
 
 use std::path::PathBuf;

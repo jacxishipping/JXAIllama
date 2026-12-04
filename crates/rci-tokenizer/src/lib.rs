@@ -7,8 +7,10 @@
 //! tokenizer built from a GGUF file's own tokenizer
 //! metadata.
 
+pub mod chat;
 pub mod llama;
 pub mod tokenizer;
 
+pub use chat::{ChatMessage, ChatRole, ChatTemplate};
 pub use llama::LlamaTokenizer;
 pub use tokenizer::{NullTokenizer, Tokenizer, TokenizerInfo};

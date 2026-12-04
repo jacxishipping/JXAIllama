@@ -103,15 +103,14 @@ they will stop catching genuinely dead dependencies later.
 
 ## Open decisions (deferred from the kickoff audit, not silently settled)
 
-- **License:** `Cargo.toml` uses Apache-2.0 from the Implementation
-  Spec, but the Decisions doc lists the license as an open question.
-  Confirm Apache-2.0 before publishing.
-- **First model:** no exact GGUF model/checkpoint is named yet.
-  Required before v0.3.0, not before Sprint 01.
-- **CI host / repo host:** GitHub Actions is used in
-  `.github/workflows/ci.yml` as the default. Confirm or replace it
-  when the repository is published; the `v0.1.0-foundation` tag
-  currently exists only in the local repository, with no remote.
+- **License:** Apache-2.0, decided 2026-12-01 for the engine code and
+  the model weights. See `LICENSE`.
+- **First model:** TinyLlama-1.1B-Chat-v1.0, GGUF Q8_0, 1.17 GB
+  (`TheBloke/TinyLlama-1.1B-Chat-v1.0-GGUF`), decided 2026-12-01.
+  First inference landed in v0.3.0.
+- **CI host / repo host:** GitHub Actions in
+  `.github/workflows/ci.yml`. The repository is published at
+  `jacxishipping/JXAIllama`, current through v0.4.0 (M3).
 - **AArch64 native runner:** none available. Emulated tests run
   under qemu (see above). See `docs/PORTABILITY.md`.
 - **serde_json float parsing:** 1.0.154 is off by 1 ULP when parsing

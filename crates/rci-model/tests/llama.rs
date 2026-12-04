@@ -203,6 +203,249 @@ fn reset_clears_position_and_cache_and_reproduces_logits() {
     );
 }
 
+// --- M5 Slice 2: batched prefill vs token path -------------------------
+//
+// The token-by-token path is the oracle: every call below
+// prefills one token through `forward`. The batched path
+// prefills the whole prompt in one `prefill_tokens` call
+// through `forward_batch`. Both must agree on the final
+// logits (1e-2 absolute, the established differential
+// tolerance) and on greedy generation afterwards — the
+// generation check also validates the KV cache contents,
+// since generation attends over the cached K/V.
+
+/// Token-by-token oracle for `tokens`: final logits plus 3
+/// greedily generated tokens.
+fn token_path_logits_and_generation(model: &LlamaModel, tokens: &[u32]) -> (Vec<f32>, Vec<u32>) {
+    let mut session = model.create_session().unwrap();
+    for &token in tokens {
+        session.prefill_tokens(&[token]).unwrap();
+    }
+    let logits = session.last_logits().unwrap().to_vec();
+    let generated = session
+        .generate(GenerationConfig::with_max_new_tokens(3))
+        .unwrap();
+    (logits, generated.tokens)
+}
+
+/// Batched path for `tokens`: final logits plus 3 greedily
+/// generated tokens.
+fn batched_path_logits_and_generation(model: &LlamaModel, tokens: &[u32]) -> (Vec<f32>, Vec<u32>) {
+    let mut session = model.create_session().unwrap();
+    session.prefill_tokens(tokens).unwrap();
+    let logits = session.last_logits().unwrap().to_vec();
+    let generated = session
+        .generate(GenerationConfig::with_max_new_tokens(3))
+        .unwrap();
+    (logits, generated.tokens)
+}
+
+fn assert_batched_matches_token(model: &LlamaModel, tokens: &[u32]) {
+    let (token_logits, token_gen) = token_path_logits_and_generation(model, tokens);
+    let (batch_logits, batch_gen) = batched_path_logits_and_generation(model, tokens);
+    let diff = token_logits
+        .iter()
+        .zip(&batch_logits)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0_f32, f32::max);
+    eprintln!(
+        "batched vs token prefill ({} tokens): max abs logit diff {diff}",
+        tokens.len()
+    );
+    assert!(
+        diff <= 1e-2,
+        "batched prefill logits differ from the token path by {diff} (tolerance 1e-2)"
+    );
+    assert_eq!(
+        token_gen, batch_gen,
+        "greedy generation after batched prefill must match the token path"
+    );
+}
+
+#[test]
+fn batched_prefill_matches_token_prefill_two_tokens() {
+    let Some(model) = load_real_model(LlamaConfig::default()) else {
+        return;
+    };
+    assert_batched_matches_token(&model, &[1, 1576]);
+}
+
+#[test]
+fn batched_prefill_matches_token_prefill_short() {
+    let Some(model) = load_real_model(LlamaConfig::default()) else {
+        return;
+    };
+    let tokens = [
+        1, 1576, 7483, 310, 3444, 338, 29871, 13, 259, 13, 29871, 1214, 338, 29871, 13, 259, 13,
+    ];
+    assert_batched_matches_token(&model, &tokens);
+}
+
+// --- M5 Slice 5: chunked prefill -----------------------------------
+//
+// Chunked prefill must match one unchunked `prefill_tokens`
+// call: same final logits (1e-2), same greedy generation
+// afterwards (which also validates the KV cache contents).
+
+/// Chunked prefill of `tokens` in chunks of `chunk_size`,
+/// returning (final logits, 3 greedily generated tokens).
+fn chunked_path_logits_and_generation(
+    model: &LlamaModel,
+    tokens: &[u32],
+    chunk_size: usize,
+) -> (Vec<f32>, Vec<u32>) {
+    let mut session = model.create_session().unwrap();
+    session.prefill_chunked(tokens, chunk_size).unwrap();
+    let logits = session.last_logits().unwrap().to_vec();
+    let generated = session
+        .generate(GenerationConfig::with_max_new_tokens(3))
+        .unwrap();
+    (logits, generated.tokens)
+}
+
+#[test]
+fn chunked_prefill_matches_unchunked() {
+    let Some(model) = load_real_model(LlamaConfig::default()) else {
+        return;
+    };
+    let tokens = [
+        1, 1576, 7483, 310, 3444, 338, 29871, 13, 259, 13, 29871, 1214, 338, 29871, 13, 259, 13,
+    ];
+    let (want_logits, want_gen) = batched_path_logits_and_generation(&model, &tokens);
+    // Chunk sizes 5 and 8 split the prompt mid-way; 1
+    // routes every chunk through the token path; 17 is a
+    // single chunk (identical to the unchunked call).
+    for chunk_size in [1, 5, 8, 17, 100] {
+        let (logits, generated) = chunked_path_logits_and_generation(&model, &tokens, chunk_size);
+        let diff = want_logits
+            .iter()
+            .zip(&logits)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        eprintln!("chunked (chunk {chunk_size}) vs unchunked: max abs logit diff {diff}");
+        assert!(
+            diff <= 1e-2,
+            "chunked prefill (chunk {chunk_size}) differs from unchunked by {diff}"
+        );
+        assert_eq!(
+            want_gen, generated,
+            "greedy generation after chunked prefill (chunk {chunk_size}) must match unchunked"
+        );
+    }
+}
+
+#[test]
+fn chunked_prefill_matches_unchunked_long() {
+    let Some(model) = load_real_model(LlamaConfig::default()) else {
+        return;
+    };
+    // 128 tokens: a short phrase repeated; the oracle is
+    // the unchunked batched path, not the token path.
+    let phrase = [1, 1576, 7483, 310, 3444, 338, 29871, 13];
+    let tokens: Vec<u32> = phrase.iter().cycle().take(128).copied().collect();
+    let (want_logits, want_gen) = batched_path_logits_and_generation(&model, &tokens);
+    let (logits, generated) = chunked_path_logits_and_generation(&model, &tokens, 32);
+    let diff = want_logits
+        .iter()
+        .zip(&logits)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0_f32, f32::max);
+    eprintln!("chunked (128 tokens, chunk 32) vs unchunked: max abs logit diff {diff}");
+    assert!(
+        diff <= 1e-2,
+        "chunked prefill (128 tokens) differs from unchunked by {diff}"
+    );
+    assert_eq!(
+        want_gen, generated,
+        "greedy generation after chunked prefill (128 tokens) must match unchunked"
+    );
+}
+
+#[test]
+fn chunked_prefill_matches_unchunked_mid_session() {
+    let Some(model) = load_real_model(LlamaConfig::default()) else {
+        return;
+    };
+    // Prefill 5 tokens, then 12 more in chunks of 5 (chunk
+    // boundaries at non-zero positions) vs 12 unchunked.
+    let first = [1, 1576, 7483, 310, 3444];
+    let rest = [
+        338, 29871, 13, 259, 13, 29871, 1214, 338, 29871, 13, 259, 13,
+    ];
+    let mut session = model.create_session().unwrap();
+    session.prefill_tokens(&first).unwrap();
+    session.prefill_chunked(&rest, 5).unwrap();
+    let logits = session.last_logits().unwrap().to_vec();
+    let generated = session
+        .generate(GenerationConfig::with_max_new_tokens(3))
+        .unwrap()
+        .tokens;
+    let mut all = first.to_vec();
+    all.extend_from_slice(&rest);
+    let (want_logits, want_gen) = token_path_logits_and_generation(&model, &all);
+    let diff = want_logits
+        .iter()
+        .zip(&logits)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0_f32, f32::max);
+    eprintln!("chunked mid-session (5+12) vs token path: max abs logit diff {diff}");
+    assert!(
+        diff <= 1e-2,
+        "mid-session chunked prefill differs from the token path by {diff}"
+    );
+    assert_eq!(
+        want_gen, generated,
+        "greedy generation after mid-session chunked prefill must match the token path"
+    );
+}
+
+#[test]
+fn chunked_prefill_rejects_zero_chunk_size() {
+    let Some(model) = load_real_model(LlamaConfig::default()) else {
+        return;
+    };
+    let mut session = model.create_session().unwrap();
+    assert!(session.prefill_chunked(&[1, 1576], 0).is_err());
+    assert!(session.prefill_chunked(&[], 8).is_err());
+}
+
+#[test]
+fn batched_prefill_matches_token_prefill_mid_session() {
+    let Some(model) = load_real_model(LlamaConfig::default()) else {
+        return;
+    };
+    // First 5 tokens, then 7 more starting at position 5:
+    // the batched path must handle a non-zero start position
+    // (RoPE positions, cache appends, causal attention).
+    let first = [1, 1576, 7483, 310, 3444];
+    let rest = [338, 29871, 13, 259, 13, 29871, 1214];
+    let mut all = first.to_vec();
+    all.extend_from_slice(&rest);
+    let (token_logits, token_gen) = token_path_logits_and_generation(&model, &all);
+    let mut session = model.create_session().unwrap();
+    session.prefill_tokens(&first).unwrap();
+    session.prefill_tokens(&rest).unwrap();
+    let batch_logits = session.last_logits().unwrap().to_vec();
+    let batch_gen = session
+        .generate(GenerationConfig::with_max_new_tokens(3))
+        .unwrap()
+        .tokens;
+    let diff = token_logits
+        .iter()
+        .zip(&batch_logits)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0_f32, f32::max);
+    eprintln!("batched vs token prefill (mid-session 5+7): max abs logit diff {diff}");
+    assert!(
+        diff <= 1e-2,
+        "mid-session batched prefill logits differ from the token path by {diff}"
+    );
+    assert_eq!(
+        token_gen, batch_gen,
+        "greedy generation after mid-session batched prefill must match the token path"
+    );
+}
+
 #[test]
 fn empty_prompt_is_invalid_input() {
     let Some(model) = load_real_model(LlamaConfig::default()) else {
@@ -488,4 +731,134 @@ fn hidden_not_divisible_by_heads_fails() {
         "got: {err}"
     );
     assert!(err.to_string().contains("divisible"));
+}
+
+// ---------------------------------------------------------------------
+// M4 Slice 5: token_logprobs + F32-reference mode
+// ---------------------------------------------------------------------
+
+/// Manual log-softmax of `token` under `logits` (max-subtracted,
+/// F64 accumulation): the independent check for
+/// `token_logprobs`, which computes it on the fly in F32.
+fn manual_log_softmax(logits: &[f32], token: u32) -> f64 {
+    let max = logits.iter().fold(f32::NEG_INFINITY, |m, &v| m.max(v)) as f64;
+    let mut sum = 0.0_f64;
+    for &v in logits {
+        sum += (f64::from(v) - max).exp();
+    }
+    f64::from(logits[token as usize]) - max - sum.ln()
+}
+
+#[test]
+fn token_logprobs_matches_manual_log_softmax() {
+    let Some(model) = load_real_model(LlamaConfig::default()) else {
+        return;
+    };
+    // "The capital of France is" starts [1, 1576, 7483, ...]
+    // (M2 demo); three tokens give two scored positions.
+    let tokens = [1_u32, 1576, 7483];
+    let mut session = model.create_session().unwrap();
+    let logprobs = session.token_logprobs(&tokens).unwrap();
+    assert_eq!(logprobs.len(), 2);
+    assert!(logprobs.iter().all(|v| v.is_finite() && *v <= 0.0));
+    assert_eq!(session.position(), 3);
+
+    // Recompute from the prefill logits of a fresh session:
+    // after prefilling [1], the logits score token 1576;
+    // after [1, 1576], they score 7483.
+    let mut check = model.create_session().unwrap();
+    let first = check.prefill_tokens(&[1]).unwrap();
+    let want0 = manual_log_softmax(&first.logits, 1576);
+    let second = check.prefill_tokens(&[1576]).unwrap();
+    let want1 = manual_log_softmax(&second.logits, 7483);
+    for (i, (&got, want)) in logprobs.iter().zip([want0, want1]).enumerate() {
+        let allowed = 1e-4 * want.abs().max(1.0);
+        assert!(
+            (f64::from(got) - want).abs() <= allowed,
+            "position {i}: logprob {got} vs manual {want}"
+        );
+    }
+    eprintln!("token_logprobs [1, 1576, 7483]: {logprobs:?}");
+}
+
+#[test]
+fn token_logprobs_leaves_session_prefilled_for_generate() {
+    let Some(model) = load_real_model(LlamaConfig::default()) else {
+        return;
+    };
+    let mut session = model.create_session().unwrap();
+    session.token_logprobs(&[1, 1576]).unwrap();
+    assert_eq!(session.position(), 2);
+    let generated = session
+        .generate(GenerationConfig::with_max_new_tokens(1))
+        .unwrap();
+    assert_eq!(generated.tokens.len(), 1);
+    assert!(generated.tokens[0] < 32000);
+}
+
+#[test]
+fn token_logprobs_rejects_short_and_bad_inputs() {
+    let Some(model) = load_real_model(LlamaConfig::default()) else {
+        return;
+    };
+    let mut session = model.create_session().unwrap();
+    assert!(matches!(
+        session.token_logprobs(&[]),
+        Err(InferenceError::InvalidInput { .. })
+    ));
+    assert!(matches!(
+        session.token_logprobs(&[1]),
+        Err(InferenceError::InvalidInput { .. })
+    ));
+    assert!(matches!(
+        session.token_logprobs(&[1, 32000]),
+        Err(InferenceError::InvalidInput { .. })
+    ));
+    // The session is untouched by the rejected calls.
+    assert_eq!(session.position(), 0);
+}
+
+#[test]
+fn reference_f32_mode_agrees_with_quantized_logits() {
+    // M4 Slice 5 differential test: same weights, same prompt,
+    // different matmul paths. The logits must agree closely —
+    // the tolerance (1e-2 absolute) is set from the measured
+    // run in docs/M4_REPORT.md, not guessed: the two paths
+    // differ only by accumulation rounding, compounded over
+    // 22 layers.
+    let Some(quantized) = load_real_model(LlamaConfig::default()) else {
+        return;
+    };
+    let Some(reference) = load_real_model(LlamaConfig::with_reference_f32(true)) else {
+        return;
+    };
+    assert!(!quantized.reference_f32());
+    assert!(reference.reference_f32());
+    let tokens = [1_u32, 1576, 7483];
+    let mut sq = quantized.create_session().unwrap();
+    let mut sr = reference.create_session().unwrap();
+    let lq = sq.prefill_tokens(&tokens).unwrap().logits;
+    let lr = sr.prefill_tokens(&tokens).unwrap().logits;
+    assert_eq!(lq.len(), lr.len());
+    let mut max_diff = 0.0_f32;
+    let mut argmax_q = 0_usize;
+    let mut argmax_r = 0_usize;
+    for (i, (&a, &b)) in lq.iter().zip(lr.iter()).enumerate() {
+        max_diff = max_diff.max((a - b).abs());
+        if a > lq[argmax_q] {
+            argmax_q = i;
+        }
+        if b > lr[argmax_r] {
+            argmax_r = i;
+        }
+    }
+    eprintln!("reference vs quantized logits: max abs diff {max_diff}");
+    assert!(
+        max_diff <= 1e-2,
+        "logit diff {max_diff} exceeds the 1e-2 differential tolerance"
+    );
+    assert_eq!(
+        argmax_q, argmax_r,
+        "greedy next token must agree between the two paths"
+    );
 }

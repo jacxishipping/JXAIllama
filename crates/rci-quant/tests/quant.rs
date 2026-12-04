@@ -5,13 +5,18 @@
 use half::f16;
 use rci_kernels::FeatureSet;
 use rci_quant::{
-    QuantError, dequantize, dequantize_f16, dequantize_q4_0, dequantize_q8_0, encoded_bytes,
-    quantized_gemv, quantized_gemv_with_features, row_bytes,
+    QuantError, QuantGemmArgs, dequantize, dequantize_f16, dequantize_q4_0, dequantize_q8_0,
+    encoded_bytes, quantized_dot, quantized_dot_f32, quantized_dot_f32_with_features,
+    quantized_dot_with_features, quantized_gemm, quantized_gemm_with_features, quantized_gemv,
+    quantized_gemv_with_features, row_bytes,
 };
 use rci_tensor::DType;
 
 #[cfg(target_arch = "x86_64")]
 use rci_quant::quantized_gemv_avx2;
+
+#[cfg(target_arch = "x86_64")]
+use rci_quant::{gemm_q8_0_avx2_tiled, gemm_q8_0_avx512};
 
 #[cfg(target_arch = "aarch64")]
 use rci_quant::quantized_gemv_q8_0_neon;
@@ -1080,4 +1085,830 @@ fn dispatch_neon_not_selected_off_aarch64() {
     let mut y_ref = vec![0.0_f32; 3];
     rci_kernels::gemv(3, 96, &deq, &x, &mut y_ref, 1.0, 0.0).unwrap();
     assert_eq!(y, y_ref, "neon must not be selected off AArch64");
+}
+
+// ---------------------------------------------------------------------
+// M4 Slice 2: quantized dot products vs the scalar oracle
+// ---------------------------------------------------------------------
+
+/// Hand-built Q8_0 block: F16 scale + 32 int8 values, no encoder
+/// in the loop, so the expected dot is hand-computable.
+fn q8_0_block(scale: f32, values: &[i8; 32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(34);
+    out.extend_from_slice(&f16::from_f32(scale).to_bits().to_le_bytes());
+    for &v in values {
+        out.push(v as u8);
+    }
+    out
+}
+
+/// Hand-built Q4_0 block: F16 scale + 16 packed nibble bytes.
+fn q4_0_block(scale: f32, nibbles: &[u8; 32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(18);
+    out.extend_from_slice(&f16::from_f32(scale).to_bits().to_le_bytes());
+    for pair in nibbles.as_chunks::<2>().0 {
+        out.push(pair[0] | (pair[1] << 4));
+    }
+    out
+}
+
+/// Tolerance for SIMD vs scalar dot: 1e-4 relative to the scalar
+/// result's magnitude, floored at 1.0 (same convention as the
+/// GEMV tests).
+fn assert_close_dot(actual: f32, expected: f32) {
+    let allowed = 1e-4 * expected.abs().max(1.0);
+    assert!(
+        (actual - expected).abs() <= allowed,
+        "dot {actual} vs scalar {expected}: diff {} exceeds allowed {allowed}",
+        (actual - expected).abs()
+    );
+}
+
+/// F64 reference dot of two decoded vectors: validates the
+/// scalar oracle itself, not just SIMD-vs-scalar agreement.
+fn dot_f64_reference(a: &[f32], b: &[f32]) -> f64 {
+    a.iter()
+        .zip(b.iter())
+        .map(|(&x, &y)| f64::from(x) * f64::from(y))
+        .sum()
+}
+
+#[test]
+fn dot_q8_0_matches_hand_computed() {
+    // Scale 1.0, a = [1, 2, ..., 32], b = [2, 2, ..., 2]:
+    // dot = 2 * sum(1..32) = 2 * 528 = 1056.
+    let a_values: [i8; 32] = core::array::from_fn(|i| (i + 1) as i8);
+    let b_values: [i8; 32] = [2; 32];
+    let a = q8_0_block(1.0, &a_values);
+    let b = q8_0_block(1.0, &b_values);
+    assert_eq!(quantized_dot(DType::Q8_0, &a, &b).unwrap(), 1056.0);
+    // Scale 0.5 on both sides: dot = 1056 * 0.25 = 264.
+    let a = q8_0_block(0.5, &a_values);
+    let b = q8_0_block(0.5, &b_values);
+    assert_eq!(quantized_dot(DType::Q8_0, &a, &b).unwrap(), 264.0);
+}
+
+#[test]
+fn dot_q4_0_matches_hand_computed() {
+    // Scale 1.0, nibbles all 8 (value 0) except the first two:
+    // nibble 9 -> 1, nibble 7 -> -1; dot with itself = 1 + 1 = 2.
+    let mut nibbles = [8_u8; 32];
+    nibbles[0] = 9;
+    nibbles[1] = 7;
+    let a = q4_0_block(1.0, &nibbles);
+    assert_eq!(quantized_dot(DType::Q4_0, &a, &a).unwrap(), 2.0);
+    // Scale 2.0: values double, dot quadruples: 8.
+    let a = q4_0_block(2.0, &nibbles);
+    assert_eq!(quantized_dot(DType::Q4_0, &a, &a).unwrap(), 8.0);
+}
+
+#[test]
+fn dot_f32_matches_hand_computed() {
+    // Q8_0 scale 1.0, a = [1, -1, 0, ...] dot F32 [3, 4, 5, ...] = 3 - 4 = -1.
+    let mut values = [0_i8; 32];
+    values[0] = 1;
+    values[1] = -1;
+    let a = q8_0_block(1.0, &values);
+    let mut x = vec![0.0_f32; 32];
+    x[0] = 3.0;
+    x[1] = 4.0;
+    x[2] = 5.0;
+    assert_eq!(quantized_dot_f32(DType::Q8_0, &a, &x).unwrap(), -1.0);
+}
+
+#[test]
+fn dot_q8_0_matches_f64_reference_random() {
+    let mut rng = 0xd07_0001_u64;
+    for blocks in [1, 2, 5] {
+        let n = blocks * 32;
+        let av: Vec<f32> = (0..n).map(|_| rand_f32(&mut rng)).collect();
+        let bv: Vec<f32> = (0..n).map(|_| rand_f32(&mut rng)).collect();
+        let a = encode_q8_0(&av);
+        let b = encode_q8_0(&bv);
+        // The scalar oracle is decode-then-dot in F32; the F64
+        // reference bounds its rounding error.
+        let mut da = vec![0.0_f32; n];
+        let mut db = vec![0.0_f32; n];
+        dequantize_q8_0(&a, &mut da).unwrap();
+        dequantize_q8_0(&b, &mut db).unwrap();
+        let want = dot_f64_reference(&da, &db);
+        let got = quantized_dot(DType::Q8_0, &a, &b).unwrap();
+        let allowed = 1e-4 * want.abs().max(1.0);
+        assert!(
+            (f64::from(got) - want).abs() <= allowed,
+            "blocks {blocks}: dot {got} vs F64 reference {want}"
+        );
+        // And the Q8_0·F32 path against the same reference.
+        let got_f = quantized_dot_f32(DType::Q8_0, &a, &bv).unwrap();
+        let want_f = dot_f64_reference(&da, &bv);
+        let allowed_f = 1e-4 * want_f.abs().max(1.0);
+        assert!(
+            (f64::from(got_f) - want_f).abs() <= allowed_f,
+            "blocks {blocks}: dot_f32 {got_f} vs F64 reference {want_f}"
+        );
+    }
+}
+
+#[test]
+fn dot_q4_0_matches_f64_reference_random() {
+    let mut rng = 0xd07_0002_u64;
+    for blocks in [1, 3] {
+        let n = blocks * 32;
+        let av: Vec<f32> = (0..n).map(|_| rand_f32(&mut rng)).collect();
+        let bv: Vec<f32> = (0..n).map(|_| rand_f32(&mut rng)).collect();
+        let a = encode_q4_0(&av);
+        let b = encode_q4_0(&bv);
+        let mut da = vec![0.0_f32; n];
+        let mut db = vec![0.0_f32; n];
+        dequantize_q4_0(&a, &mut da).unwrap();
+        dequantize_q4_0(&b, &mut db).unwrap();
+        let want = dot_f64_reference(&da, &db);
+        let got = quantized_dot(DType::Q4_0, &a, &b).unwrap();
+        let allowed = 1e-4 * want.abs().max(1.0);
+        assert!(
+            (f64::from(got) - want).abs() <= allowed,
+            "blocks {blocks}: Q4_0 dot {got} vs F64 reference {want}"
+        );
+        let got_f = quantized_dot_f32(DType::Q4_0, &a, &bv).unwrap();
+        let want_f = dot_f64_reference(&da, &bv);
+        let allowed_f = 1e-4 * want_f.abs().max(1.0);
+        assert!(
+            (f64::from(got_f) - want_f).abs() <= allowed_f,
+            "blocks {blocks}: Q4_0 dot_f32 {got_f} vs F64 reference {want_f}"
+        );
+    }
+}
+
+#[test]
+fn dot_rejects_bad_inputs() {
+    let a = encode_q8_0(&[0.5_f32; 64]);
+    let b = encode_q8_0(&[0.5_f32; 64]);
+    let x = vec![0.5_f32; 64];
+    // Truncated encoded data (not a whole number of blocks).
+    assert_eq!(
+        quantized_dot(DType::Q8_0, &a[..40], &b),
+        Err(QuantError::InvalidBlockSize {
+            dtype: DType::Q8_0,
+            what: "encoded data (first operand)",
+            got: 40,
+            block_size: 34,
+        })
+    );
+    // Mismatched block counts.
+    assert_eq!(
+        quantized_dot(DType::Q8_0, &a, &b[..34]),
+        Err(QuantError::LengthMismatch {
+            dtype: DType::Q8_0,
+            what: "encoded data (second operand)",
+            expected: 68,
+            got: 34,
+        })
+    );
+    // F32 side the wrong length.
+    assert_eq!(
+        quantized_dot_f32(DType::Q8_0, &a, &x[..32]),
+        Err(QuantError::LengthMismatch {
+            dtype: DType::Q8_0,
+            what: "F32 vector",
+            expected: 64,
+            got: 32,
+        })
+    );
+    // Non-quantized dtypes are rejected explicitly.
+    for dtype in [DType::F16, DType::F32, DType::Bf16, DType::F64] {
+        assert_eq!(
+            quantized_dot(dtype, &a, &b),
+            Err(QuantError::UnsupportedDtype {
+                dtype,
+                operation: "quantized_dot",
+            })
+        );
+        assert_eq!(
+            quantized_dot_f32(dtype, &a, &x),
+            Err(QuantError::UnsupportedDtype {
+                dtype,
+                operation: "quantized_dot_f32",
+            })
+        );
+    }
+    // Empty vectors dot to zero (zero blocks, no error).
+    assert_eq!(quantized_dot(DType::Q8_0, &[], &[]).unwrap(), 0.0);
+    assert_eq!(quantized_dot_f32(DType::Q8_0, &[], &[]).unwrap(), 0.0);
+}
+
+#[test]
+fn dot_dispatch_scalar_when_features_absent() {
+    // Empty feature set forces the scalar oracle: bitwise
+    // agreement with a decode-then-dot reference computed in
+    // the test.
+    let mut rng = 0xd07_0003_u64;
+    let n = 3 * 32;
+    let av: Vec<f32> = (0..n).map(|_| rand_f32(&mut rng)).collect();
+    let bv: Vec<f32> = (0..n).map(|_| rand_f32(&mut rng)).collect();
+    let a = encode_q8_0(&av);
+    let b = encode_q8_0(&bv);
+    let got = quantized_dot_with_features(DType::Q8_0, &a, &b, &FeatureSet::empty()).unwrap();
+    let mut da = vec![0.0_f32; n];
+    let mut db = vec![0.0_f32; n];
+    dequantize_q8_0(&a, &mut da).unwrap();
+    dequantize_q8_0(&b, &mut db).unwrap();
+    let mut want = 0.0_f32;
+    for i in 0..n {
+        want += da[i] * db[i];
+    }
+    assert_eq!(got, want, "empty features must take the scalar path");
+}
+
+#[test]
+#[cfg(target_arch = "x86_64")]
+fn dot_dispatch_selects_avx2_on_this_machine() {
+    let features = FeatureSet::detect();
+    assert!(features.has("avx2") && features.has("fma"));
+    let mut rng = 0xd07_0004_u64;
+    for blocks in [1, 4, 33] {
+        let n = blocks * 32;
+        let av: Vec<f32> = (0..n).map(|_| rand_f32(&mut rng)).collect();
+        let bv: Vec<f32> = (0..n).map(|_| rand_f32(&mut rng)).collect();
+        let a = encode_q8_0(&av);
+        let b = encode_q8_0(&bv);
+        let scalar =
+            quantized_dot_with_features(DType::Q8_0, &a, &b, &FeatureSet::empty()).unwrap();
+        let got = quantized_dot(DType::Q8_0, &a, &b).unwrap();
+        assert_close_dot(got, scalar);
+        let scalar_f =
+            quantized_dot_f32_with_features(DType::Q8_0, &a, &bv, &FeatureSet::empty()).unwrap();
+        let got_f = quantized_dot_f32(DType::Q8_0, &a, &bv).unwrap();
+        assert_close_dot(got_f, scalar_f);
+    }
+}
+
+#[test]
+#[cfg(target_arch = "aarch64")]
+fn dot_dispatch_selects_neon_on_aarch64() {
+    // Under qemu the virtual CPU reports neon usable; the
+    // dispatched NEON dot must match the scalar oracle
+    // within tolerance.
+    let features = FeatureSet::detect();
+    assert!(features.has("neon"));
+    let mut rng = 0xd07_0005_u64;
+    let n = 4 * 32;
+    let av: Vec<f32> = (0..n).map(|_| rand_f32(&mut rng)).collect();
+    let bv: Vec<f32> = (0..n).map(|_| rand_f32(&mut rng)).collect();
+    let a = encode_q8_0(&av);
+    let b = encode_q8_0(&bv);
+    let scalar = quantized_dot_with_features(DType::Q8_0, &a, &b, &FeatureSet::empty()).unwrap();
+    assert_close_dot(quantized_dot(DType::Q8_0, &a, &b).unwrap(), scalar);
+    let scalar_f =
+        quantized_dot_f32_with_features(DType::Q8_0, &a, &bv, &FeatureSet::empty()).unwrap();
+    assert_close_dot(quantized_dot_f32(DType::Q8_0, &a, &bv).unwrap(), scalar_f);
+}
+
+// ---------------------------------------------------------------------
+// M4 Slice 3: quantized GEMM vs the scalar oracle
+// ---------------------------------------------------------------------
+
+/// F64 reference GEMM: dequantize the whole weight matrix in
+/// the *test only* (never in the kernel), then compute
+/// `C = alpha * (W x X) + beta * C` in F64. Bounds the
+/// scalar oracle's rounding error.
+#[allow(clippy::too_many_arguments)]
+fn gemm_f64_reference(
+    dtype: DType,
+    weight: &[u8],
+    rows: usize,
+    cols: usize,
+    x: &[f32],
+    n: usize,
+    y: &[f32],
+    alpha: f32,
+    beta: f32,
+) -> Vec<f64> {
+    let mut w = vec![0.0_f32; rows * cols];
+    dequantize(dtype, weight, &mut w).unwrap();
+    let mut out = vec![0.0_f64; rows * n];
+    for j in 0..rows {
+        for c in 0..n {
+            let mut acc = 0.0_f64;
+            for k in 0..cols {
+                acc += f64::from(w[j * cols + k]) * f64::from(x[k * n + c]);
+            }
+            out[j * n + c] = f64::from(alpha) * acc + f64::from(beta) * f64::from(y[j * n + c]);
+        }
+    }
+    out
+}
+
+fn assert_close_gemm(actual: &[f32], expected_f64: &[f64]) {
+    assert_eq!(actual.len(), expected_f64.len());
+    for (i, (&a, &e)) in actual.iter().zip(expected_f64.iter()).enumerate() {
+        let allowed = 1e-4 * e.abs().max(1.0);
+        assert!(
+            (f64::from(a) - e).abs() <= allowed,
+            "index {i}: GEMM {a} vs F64 reference {e}: diff {} exceeds allowed {allowed}",
+            (f64::from(a) - e).abs()
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_gemm(
+    dtype: DType,
+    weight: &[u8],
+    rows: usize,
+    cols: usize,
+    x: &[f32],
+    n: usize,
+    y: &mut [f32],
+    alpha: f32,
+    beta: f32,
+    features: &FeatureSet,
+) {
+    let mut scratch = vec![0.0_f32; cols];
+    let mut args = QuantGemmArgs {
+        dtype,
+        weight,
+        rows,
+        cols,
+        x,
+        n,
+        y,
+        alpha,
+        beta,
+        scratch: &mut scratch,
+    };
+    quantized_gemm_with_features(&mut args, features).unwrap();
+}
+
+#[test]
+fn gemm_q8_0_matches_hand_computed() {
+    // W (2x32): row 0 is the identity-ish pattern — scale 1.0,
+    // q = [1, 0, ..., 0]; row 1 is all 2s. X (32x2): column 0
+    // is [3, 0, ...], column 1 is [0, 5, 0, ...].
+    // C[0][0] = 1*3 = 3, C[0][1] = 1*0 + 0 = 0... wait row 0
+    // has q[0] = 1 and the rest 0, so C[0] = [3, 0].
+    // Row 1: all q = 2, so C[1][0] = 2*3 = 6, C[1][1] = 2*5 = 10.
+    let mut row0 = [0_i8; 32];
+    row0[0] = 1;
+    let row1 = [2_i8; 32];
+    let mut weight = q8_0_block(1.0, &row0);
+    weight.extend_from_slice(&q8_0_block(1.0, &row1));
+    let mut x = vec![0.0_f32; 32 * 2];
+    x[0] = 3.0;
+    x[3] = 5.0; // row 1, column 1 of the 32x2 matrix
+    let mut y = vec![0.0_f32; 2 * 2];
+    run_gemm(
+        DType::Q8_0,
+        &weight,
+        2,
+        32,
+        &x,
+        2,
+        &mut y,
+        1.0,
+        0.0,
+        &FeatureSet::empty(),
+    );
+    assert_eq!(y, vec![3.0, 0.0, 6.0, 10.0]);
+    // alpha=2, beta=1 from y = ones: C = 2*C_old + 1.
+    let mut y = vec![1.0_f32; 2 * 2];
+    run_gemm(
+        DType::Q8_0,
+        &weight,
+        2,
+        32,
+        &x,
+        2,
+        &mut y,
+        2.0,
+        1.0,
+        &FeatureSet::empty(),
+    );
+    assert_eq!(y, vec![7.0, 1.0, 13.0, 21.0]);
+}
+
+#[test]
+fn gemm_q8_0_and_q4_0_match_f64_reference_random() {
+    for (dtype, encode) in [
+        (DType::Q8_0, encode_q8_0 as fn(&[f32]) -> Vec<u8>),
+        (DType::Q4_0, encode_q4_0 as fn(&[f32]) -> Vec<u8>),
+    ] {
+        let mut rng = 0x6393_0001_u64;
+        for (rows, cols, n) in [(1, 32, 1), (2, 64, 3), (3, 96, 5), (5, 128, 9)] {
+            let wv: Vec<f32> = (0..rows * cols).map(|_| rand_f32(&mut rng)).collect();
+            let weight = encode(&wv);
+            let x: Vec<f32> = (0..cols * n).map(|_| rand_f32(&mut rng)).collect();
+            let mut y = vec![0.5_f32; rows * n];
+            let y0 = y.clone();
+            run_gemm(
+                dtype,
+                &weight,
+                rows,
+                cols,
+                &x,
+                n,
+                &mut y,
+                1.0,
+                0.0,
+                &FeatureSet::empty(),
+            );
+            let want = gemm_f64_reference(dtype, &weight, rows, cols, &x, n, &y0, 1.0, 0.0);
+            assert_close_gemm(&y, &want);
+            // And with alpha/beta and a nonzero starting y.
+            let mut y2 = vec![0.25_f32; rows * n];
+            let y20 = y2.clone();
+            run_gemm(
+                dtype,
+                &weight,
+                rows,
+                cols,
+                &x,
+                n,
+                &mut y2,
+                2.0,
+                0.5,
+                &FeatureSet::empty(),
+            );
+            let want2 = gemm_f64_reference(dtype, &weight, rows, cols, &x, n, &y20, 2.0, 0.5);
+            assert_close_gemm(&y2, &want2);
+        }
+    }
+}
+
+// M5 Slice 3: register-tiled GEMM kernels vs the F64 reference
+// ---------------------------------------------------------------------
+
+/// Run one GEMM through a direct kernel entry point (the
+/// public wrappers in `rci_quant::gemm`, which fall back
+/// internally when their features or tile shape are absent).
+#[cfg(target_arch = "x86_64")]
+#[allow(clippy::too_many_arguments)]
+fn run_gemm_direct(
+    kernel: fn(&mut QuantGemmArgs<'_>, usize),
+    weight: &[u8],
+    rows: usize,
+    cols: usize,
+    x: &[f32],
+    n: usize,
+    y: &mut [f32],
+    alpha: f32,
+    beta: f32,
+) {
+    let mut scratch = vec![0.0_f32; cols];
+    let rb = row_bytes(DType::Q8_0, cols).unwrap();
+    let mut args = QuantGemmArgs {
+        dtype: DType::Q8_0,
+        weight,
+        rows,
+        cols,
+        x,
+        n,
+        y,
+        alpha,
+        beta,
+        scratch: &mut scratch,
+    };
+    kernel(&mut args, rb);
+}
+
+/// Tileable shapes through the public dispatch: on this
+/// machine the AVX-512 tiled kernel takes the n % 32 == 0
+/// shapes and the AVX2 tiled kernel the n % 16 == 0 ones;
+/// both must match the F64 reference (and the scalar
+/// oracle, via the empty-feature run in the dispatch test).
+#[test]
+fn gemm_tiled_matches_f64_reference_random() {
+    let features = FeatureSet::detect();
+    let mut rng = 0x6393_0003_u64;
+    for (rows, cols, n) in [
+        (4, 64, 32),
+        (8, 128, 32),
+        (4, 64, 16),
+        (12, 96, 48),
+        (8, 64, 64),
+    ] {
+        let wv: Vec<f32> = (0..rows * cols).map(|_| rand_f32(&mut rng)).collect();
+        let weight = encode_q8_0(&wv);
+        let x: Vec<f32> = (0..cols * n).map(|_| rand_f32(&mut rng)).collect();
+        let mut y = vec![0.25_f32; rows * n];
+        let y0 = y.clone();
+        run_gemm(
+            DType::Q8_0,
+            &weight,
+            rows,
+            cols,
+            &x,
+            n,
+            &mut y,
+            1.5,
+            0.5,
+            &features,
+        );
+        let want = gemm_f64_reference(DType::Q8_0, &weight, rows, cols, &x, n, &y0, 1.5, 0.5);
+        assert_close_gemm(&y, &want);
+    }
+}
+
+#[test]
+#[cfg(target_arch = "x86_64")]
+fn gemm_avx2_tiled_direct_matches_f64_reference() {
+    let mut rng = 0x6393_0004_u64;
+    // Tileable (4, 64, 16) plus a non-tileable shape, which
+    // the wrapper must route to the M4 kernel without error.
+    for (rows, cols, n) in [(4, 64, 16), (8, 128, 32), (3, 64, 17)] {
+        let wv: Vec<f32> = (0..rows * cols).map(|_| rand_f32(&mut rng)).collect();
+        let weight = encode_q8_0(&wv);
+        let x: Vec<f32> = (0..cols * n).map(|_| rand_f32(&mut rng)).collect();
+        let mut y = vec![0.25_f32; rows * n];
+        let y0 = y.clone();
+        run_gemm_direct(
+            gemm_q8_0_avx2_tiled,
+            &weight,
+            rows,
+            cols,
+            &x,
+            n,
+            &mut y,
+            1.5,
+            0.5,
+        );
+        let want = gemm_f64_reference(DType::Q8_0, &weight, rows, cols, &x, n, &y0, 1.5, 0.5);
+        assert_close_gemm(&y, &want);
+    }
+}
+
+#[test]
+#[cfg(target_arch = "x86_64")]
+fn gemm_avx512_direct_matches_f64_reference() {
+    let mut rng = 0x6393_0005_u64;
+    // Tileable (4, 64, 32) plus a non-tileable shape, which
+    // the wrapper must route to the AVX2 tiled kernel
+    // (and on to the M4 kernel) without error.
+    for (rows, cols, n) in [(4, 64, 32), (8, 128, 64), (4, 64, 16)] {
+        let wv: Vec<f32> = (0..rows * cols).map(|_| rand_f32(&mut rng)).collect();
+        let weight = encode_q8_0(&wv);
+        let x: Vec<f32> = (0..cols * n).map(|_| rand_f32(&mut rng)).collect();
+        let mut y = vec![0.25_f32; rows * n];
+        let y0 = y.clone();
+        run_gemm_direct(
+            gemm_q8_0_avx512,
+            &weight,
+            rows,
+            cols,
+            &x,
+            n,
+            &mut y,
+            1.5,
+            0.5,
+        );
+        let want = gemm_f64_reference(DType::Q8_0, &weight, rows, cols, &x, n, &y0, 1.5, 0.5);
+        assert_close_gemm(&y, &want);
+    }
+}
+
+#[test]
+#[cfg(target_arch = "x86_64")]
+fn gemm_dispatch_selects_avx512_on_this_machine() {
+    let features = FeatureSet::detect();
+    assert!(features.has("avx512f") && features.has("fma"));
+    let mut rng = 0x6393_0006_u64;
+    // Tileable shapes: dispatched (AVX-512) vs scalar oracle.
+    for (rows, cols, n) in [(4, 64, 32), (8, 128, 64)] {
+        let wv: Vec<f32> = (0..rows * cols).map(|_| rand_f32(&mut rng)).collect();
+        let weight = encode_q8_0(&wv);
+        let x: Vec<f32> = (0..cols * n).map(|_| rand_f32(&mut rng)).collect();
+        let mut y_scalar = vec![0.25_f32; rows * n];
+        let mut y_dispatched = y_scalar.clone();
+        run_gemm(
+            DType::Q8_0,
+            &weight,
+            rows,
+            cols,
+            &x,
+            n,
+            &mut y_scalar,
+            1.5,
+            0.5,
+            &FeatureSet::empty(),
+        );
+        run_gemm(
+            DType::Q8_0,
+            &weight,
+            rows,
+            cols,
+            &x,
+            n,
+            &mut y_dispatched,
+            1.5,
+            0.5,
+            &features,
+        );
+        assert_close_gemm(
+            &y_dispatched,
+            &y_scalar.iter().map(|&v| f64::from(v)).collect::<Vec<_>>(),
+        );
+    }
+}
+
+#[test]
+fn gemm_rejects_bad_inputs() {
+    let weight = encode_q8_0(&[0.5_f32; 2 * 64]);
+    let x = vec![0.5_f32; 64 * 2];
+    let mut y = vec![0.0_f32; 2 * 2];
+    let mut scratch = vec![0.0_f32; 64];
+    let mut args = QuantGemmArgs {
+        dtype: DType::Q8_0,
+        weight: &weight,
+        rows: 2,
+        cols: 64,
+        x: &x,
+        n: 2,
+        y: &mut y,
+        alpha: 1.0,
+        beta: 0.0,
+        scratch: &mut scratch,
+    };
+    // cols not a multiple of 32.
+    args.cols = 48;
+    assert_eq!(
+        quantized_gemm(&mut args),
+        Err(QuantError::ColsNotMultipleOfBlock {
+            dtype: DType::Q8_0,
+            cols: 48,
+        })
+    );
+    args.cols = 64;
+    // Wrong weight length.
+    let short = &weight[..weight.len() - 34];
+    args.weight = short;
+    assert_eq!(
+        quantized_gemm(&mut args),
+        Err(QuantError::LengthMismatch {
+            dtype: DType::Q8_0,
+            what: "weight data",
+            expected: 2 * 2 * 34,
+            got: short.len(),
+        })
+    );
+    args.weight = &weight;
+    // Wrong x length.
+    let x_short = &x[..x.len() - 1];
+    args.x = x_short;
+    assert_eq!(
+        quantized_gemm(&mut args),
+        Err(QuantError::LengthMismatch {
+            dtype: DType::Q8_0,
+            what: "input matrix",
+            expected: 64 * 2,
+            got: x_short.len(),
+        })
+    );
+    args.x = &x;
+    // Scratch too small: a fresh args struct with its own
+    // buffers, since `args` still holds borrows of `y` and
+    // `scratch`.
+    let mut small = vec![0.0_f32; 32];
+    let mut y_small = vec![0.0_f32; 2 * 2];
+    let mut args_small = QuantGemmArgs {
+        dtype: DType::Q8_0,
+        weight: &weight,
+        rows: 2,
+        cols: 64,
+        x: &x,
+        n: 2,
+        y: &mut y_small,
+        alpha: 1.0,
+        beta: 0.0,
+        scratch: &mut small,
+    };
+    assert_eq!(
+        quantized_gemm(&mut args_small),
+        Err(QuantError::LengthMismatch {
+            dtype: DType::Q8_0,
+            what: "scratch",
+            expected: 64,
+            got: 32,
+        })
+    );
+    // F32 weights are rejected: the F32 GEMM is rci-kernels'.
+    args.dtype = DType::F32;
+    assert_eq!(
+        quantized_gemm(&mut args),
+        Err(QuantError::UnsupportedDtype {
+            dtype: DType::F32,
+            operation: "quantized_gemm",
+        })
+    );
+    // Zero sizes are a no-op that still validates lengths:
+    // zero rows means zero weight bytes.
+    args.dtype = DType::Q8_0;
+    args.rows = 0;
+    args.weight = &[];
+    args.y = &mut [];
+    quantized_gemm(&mut args).unwrap();
+}
+
+#[test]
+#[cfg(target_arch = "x86_64")]
+fn gemm_dispatch_selects_avx2_on_this_machine() {
+    let features = FeatureSet::detect();
+    assert!(features.has("avx2") && features.has("fma"));
+    let mut rng = 0x6393_0002_u64;
+    for (rows, cols, n) in [(1, 32, 1), (3, 96, 5), (4, 128, 9), (2, 64, 16)] {
+        let wv: Vec<f32> = (0..rows * cols).map(|_| rand_f32(&mut rng)).collect();
+        let weight = encode_q8_0(&wv);
+        let x: Vec<f32> = (0..cols * n).map(|_| rand_f32(&mut rng)).collect();
+        let mut y_scalar = vec![0.25_f32; rows * n];
+        let mut y_avx2 = y_scalar.clone();
+        run_gemm(
+            DType::Q8_0,
+            &weight,
+            rows,
+            cols,
+            &x,
+            n,
+            &mut y_scalar,
+            1.5,
+            0.5,
+            &FeatureSet::empty(),
+        );
+        run_gemm(
+            DType::Q8_0,
+            &weight,
+            rows,
+            cols,
+            &x,
+            n,
+            &mut y_avx2,
+            1.5,
+            0.5,
+            &features,
+        );
+        assert_close_gemm(
+            &y_avx2,
+            &y_scalar.iter().map(|&v| f64::from(v)).collect::<Vec<_>>(),
+        );
+        // The public entry point takes the AVX2 path too.
+        let mut y_public = vec![0.25_f32; rows * n];
+        let mut scratch = vec![0.0_f32; cols];
+        let mut args = QuantGemmArgs {
+            dtype: DType::Q8_0,
+            weight: &weight,
+            rows,
+            cols,
+            x: &x,
+            n,
+            y: &mut y_public,
+            alpha: 1.5,
+            beta: 0.5,
+            scratch: &mut scratch,
+        };
+        quantized_gemm(&mut args).unwrap();
+        assert_close_gemm(
+            &y_public,
+            &y_scalar.iter().map(|&v| f64::from(v)).collect::<Vec<_>>(),
+        );
+    }
+}
+
+#[test]
+#[cfg(target_arch = "aarch64")]
+fn gemm_dispatch_selects_neon_on_aarch64() {
+    let features = FeatureSet::detect();
+    assert!(features.has("neon"));
+    let mut rng = 0x6393_0003_u64;
+    for (rows, cols, n) in [(1, 32, 1), (3, 96, 5), (2, 64, 7)] {
+        let wv: Vec<f32> = (0..rows * cols).map(|_| rand_f32(&mut rng)).collect();
+        let weight = encode_q8_0(&wv);
+        let x: Vec<f32> = (0..cols * n).map(|_| rand_f32(&mut rng)).collect();
+        let mut y_scalar = vec![0.25_f32; rows * n];
+        let mut y_neon = y_scalar.clone();
+        run_gemm(
+            DType::Q8_0,
+            &weight,
+            rows,
+            cols,
+            &x,
+            n,
+            &mut y_scalar,
+            1.5,
+            0.5,
+            &FeatureSet::empty(),
+        );
+        run_gemm(
+            DType::Q8_0,
+            &weight,
+            rows,
+            cols,
+            &x,
+            n,
+            &mut y_neon,
+            1.5,
+            0.5,
+            &features,
+        );
+        assert_close_gemm(
+            &y_neon,
+            &y_scalar.iter().map(|&v| f64::from(v)).collect::<Vec<_>>(),
+        );
+    }
 }

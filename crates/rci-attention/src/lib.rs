@@ -19,7 +19,18 @@
 //! elements are contiguous: head `h` at position `p` starts at
 //! offset `(p * kv_heads + h) * head_dim`.
 
+use std::sync::OnceLock;
+
 use rci_core::EngineError;
+#[cfg(target_arch = "x86_64")]
+use rci_kernels::dot_avx2;
+#[cfg(target_arch = "aarch64")]
+use rci_kernels::dot_neon;
+use rci_kernels::{FeatureSet, KernelBackend, KernelOp, Registry, dot};
+
+pub mod paged;
+
+pub use paged::PagedKvCache;
 
 /// Per-layer key/value storage for causal attention.
 ///
@@ -165,6 +176,22 @@ impl KvCache {
     /// position has not been appended yet.
     pub fn v_row(&self, layer: usize, pos: usize, kv_head: usize) -> Option<&[f32]> {
         self.row(&self.v, layer, pos, kv_head)
+    }
+
+    /// The whole K store for one layer, for strided per-head
+    /// access (M5 Slice 4): head `h`'s row at position `p`
+    /// starts at `(p * kv_heads + h) * head_dim`, so rows for
+    /// one head are strided by `kv_heads * head_dim`. Returns
+    /// `None` for an out-of-range layer. The caller must only
+    /// read positions below `positions(layer)`.
+    pub fn k_layer(&self, layer: usize) -> Option<&[f32]> {
+        self.k.get(layer).map(Vec::as_slice)
+    }
+
+    /// The whole V store for one layer, same layout as
+    /// [`KvCache::k_layer`].
+    pub fn v_layer(&self, layer: usize) -> Option<&[f32]> {
+        self.v.get(layer).map(Vec::as_slice)
     }
 
     fn row<'a>(
@@ -364,4 +391,324 @@ pub fn attend(
         }
     }
     Ok(())
+}
+
+/// The dot-product backend selected for this process (M5
+/// Slice 4): resolved once, so [`attend_blocked`] does not
+/// pay a registry scan per score.
+fn dot_backend() -> KernelBackend {
+    static BACKEND: OnceLock<KernelBackend> = OnceLock::new();
+    *BACKEND.get_or_init(|| {
+        Registry::default_registry()
+            .select_or_scalar(KernelOp::Dot, &FeatureSet::detect())
+            .backend
+    })
+}
+
+/// One dot product through the selected backend (M5 Slice 4).
+fn dot_dispatched(q: &[f32], row: &[f32]) -> Result<f32, EngineError> {
+    let result = match dot_backend() {
+        #[cfg(target_arch = "x86_64")]
+        KernelBackend::Avx2 => dot_avx2(q, row),
+        #[cfg(target_arch = "aarch64")]
+        KernelBackend::Neon => dot_neon(q, row),
+        _ => dot(q, row),
+    };
+    result.map_err(|e| EngineError::ExecutionFailed {
+        op: "attend_blocked".to_string(),
+        reason: format!("dot product failed: {e}"),
+    })
+}
+
+/// Resumable online-softmax state (M6 Slice 1).
+///
+/// One [`OnlineSoftmax`] holds the running max `m`, the running
+/// sum `l`, and the output accumulator for a single query head,
+/// across any number of [`attend_blocked_into`] calls. This is
+/// what makes attention over a *paged* KV cache possible: each
+/// block of positions is processed in turn, resuming the state,
+/// and [`OnlineSoftmax::finish`] divides by the final sum —
+/// exactly the result [`attend_blocked`] computes in one call
+/// over the same positions, within the test tolerance.
+///
+/// The state also owns the per-block score scratch (grown to
+/// the largest `block` seen, never shrunk), so repeated calls
+/// do not re-allocate it.
+#[derive(Debug, Clone)]
+pub struct OnlineSoftmax {
+    /// Running max score so far (`-inf` before any position).
+    m: f32,
+    /// Running sum of `exp(score - m)` so far.
+    l: f32,
+    /// Output accumulator (not yet divided by `l`).
+    acc: Vec<f32>,
+    /// Score scratch, at least as long as the largest `block`
+    /// processed so far.
+    scores: Vec<f32>,
+}
+
+impl OnlineSoftmax {
+    /// A fresh state for one query head of length `head_dim`.
+    /// `head_dim` may be zero here — the first
+    /// [`attend_blocked_into`] call validates it and fails
+    /// before touching the state.
+    #[must_use]
+    pub fn new(head_dim: usize) -> Self {
+        Self {
+            m: f32::NEG_INFINITY,
+            l: 0.0,
+            acc: vec![0.0; head_dim],
+            scores: Vec::new(),
+        }
+    }
+
+    /// Head dimension this state was created for.
+    #[must_use]
+    pub fn head_dim(&self) -> usize {
+        self.acc.len()
+    }
+
+    /// Whether any positions have been processed yet
+    /// (`l` is zero exactly when nothing has been).
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.l == 0.0
+    }
+
+    /// Finalize: `out[j] = acc[j] / l`.
+    ///
+    /// Errors with [`EngineError::InvalidShape`] when `out`
+    /// does not have length `head_dim`, or when no positions
+    /// have been processed (dividing by a zero sum is
+    /// undefined — the same empty-softmax rule as
+    /// [`attend`]).
+    pub fn finish(&self, out: &mut [f32]) -> Result<(), EngineError> {
+        if out.len() != self.acc.len() {
+            return Err(EngineError::InvalidShape {
+                what: "OnlineSoftmax::finish".to_string(),
+                shape: vec![out.len(), self.acc.len()],
+                reason: format!("out must have length head_dim = {}", self.acc.len()),
+            });
+        }
+        if self.l == 0.0 {
+            return Err(EngineError::InvalidShape {
+                what: "OnlineSoftmax::finish".to_string(),
+                shape: vec![self.acc.len()],
+                reason: "no positions processed: softmax over an empty set is undefined"
+                    .to_string(),
+            });
+        }
+        for j in 0..self.acc.len() {
+            out[j] = self.acc[j] / self.l;
+        }
+        Ok(())
+    }
+}
+
+/// Causal single-head attention for one query vector, in
+/// blocks, resuming an [`OnlineSoftmax`] state (M6 Slice 1).
+///
+/// The same computation as [`attend_blocked`], but the state
+/// carries across calls: call it once per block of positions
+/// (for a paged cache, once per KV block), then
+/// [`OnlineSoftmax::finish`]. A single call over all
+/// positions followed by `finish` is exactly what
+/// [`attend_blocked`] does.
+///
+/// Validation and error messages match [`attend_blocked`],
+/// plus a check that `state` was created for this
+/// `head_dim`.
+#[allow(clippy::too_many_arguments)]
+pub fn attend_blocked_into(
+    q: &[f32],
+    keys: &[f32],
+    key_start: usize,
+    values: &[f32],
+    value_start: usize,
+    stride: usize,
+    positions: usize,
+    head_dim: usize,
+    block: usize,
+    state: &mut OnlineSoftmax,
+) -> Result<(), EngineError> {
+    if head_dim == 0 {
+        return Err(EngineError::InvalidShape {
+            what: "attend_blocked".to_string(),
+            shape: vec![head_dim],
+            reason: "head_dim must be non-zero".to_string(),
+        });
+    }
+    if positions == 0 {
+        return Err(EngineError::InvalidShape {
+            what: "attend_blocked".to_string(),
+            shape: vec![positions, head_dim],
+            reason: "positions must be non-zero: softmax over an empty set is undefined"
+                .to_string(),
+        });
+    }
+    if block == 0 {
+        return Err(EngineError::InvalidShape {
+            what: "attend_blocked".to_string(),
+            shape: vec![block],
+            reason: "block must be non-zero".to_string(),
+        });
+    }
+    if stride < head_dim {
+        return Err(EngineError::InvalidShape {
+            what: "attend_blocked".to_string(),
+            shape: vec![stride, head_dim],
+            reason: "stride must be at least head_dim, or rows would overlap".to_string(),
+        });
+    }
+    if q.len() != head_dim {
+        return Err(EngineError::InvalidShape {
+            what: "attend_blocked".to_string(),
+            shape: vec![q.len()],
+            reason: format!("q must have length head_dim = {head_dim}"),
+        });
+    }
+    if state.acc.len() != head_dim {
+        return Err(EngineError::InvalidShape {
+            what: "attend_blocked".to_string(),
+            shape: vec![state.acc.len(), head_dim],
+            reason: format!(
+                "state was created for head_dim = {}, not {head_dim}",
+                state.acc.len()
+            ),
+        });
+    }
+    // The last row read is `start + (positions - 1) * stride
+    // + head_dim`; it must fit inside the store.
+    for (what, store, start) in [("keys", keys, key_start), ("values", values, value_start)] {
+        let last = start
+            .checked_add((positions - 1).checked_mul(stride).ok_or_else(|| {
+                EngineError::InvalidShape {
+                    what: "attend_blocked".to_string(),
+                    shape: vec![positions, stride],
+                    reason: "(positions - 1) * stride overflows usize".to_string(),
+                }
+            })?)
+            .and_then(|n| n.checked_add(head_dim));
+        match last {
+            Some(end) if end <= store.len() => {}
+            _ => {
+                return Err(EngineError::InvalidShape {
+                    what: "attend_blocked".to_string(),
+                    shape: vec![store.len(), start],
+                    reason: format!(
+                        "{what} is too short for {positions} strided rows starting at {start}"
+                    ),
+                });
+            }
+        }
+    }
+
+    let scale = 1.0 / (head_dim as f32).sqrt();
+    // The score scratch grows to the largest block seen and
+    // is reused across calls.
+    if state.scores.len() < block {
+        state.scores.resize(block, 0.0);
+    }
+    let mut p = 0;
+    while p < positions {
+        let b = (positions - p).min(block);
+        // Scores for this block, and the block max.
+        let mut m_b = f32::NEG_INFINITY;
+        for (i, score) in state.scores.iter_mut().take(b).enumerate() {
+            let row_start = key_start + (p + i) * stride;
+            let row = &keys[row_start..row_start + head_dim];
+            let s = dot_dispatched(q, row)? * scale;
+            *score = s;
+            if s > m_b {
+                m_b = s;
+            }
+        }
+        // Rescale the running state to the new max. On the
+        // first block `state.m` is -inf, so `alpha` is 0 and
+        // the empty accumulator stays empty.
+        let m_new = state.m.max(m_b);
+        let alpha = (state.m - m_new).exp();
+        for a in state.acc.iter_mut() {
+            *a *= alpha;
+        }
+        state.l *= alpha;
+        // Accumulate this block's contributions.
+        for (i, &score) in state.scores.iter().take(b).enumerate() {
+            let w = (score - m_new).exp();
+            state.l += w;
+            let row_start = value_start + (p + i) * stride;
+            let vrow = &values[row_start..row_start + head_dim];
+            for j in 0..head_dim {
+                state.acc[j] += w * vrow[j];
+            }
+        }
+        state.m = m_new;
+        p += b;
+    }
+    Ok(())
+}
+
+/// Causal single-head attention for one query vector, in
+/// blocks (M5 Slice 4, tiled online softmax).
+///
+/// Same result as [`attend`] within the test tolerance, but
+/// it never materializes the score vector: it processes K/V
+/// in blocks of `block` positions with a running max `m`, a
+/// running sum `l`, and an output accumulator, rescaling the
+/// accumulator when a later block raises the max. Only one
+/// block of scores (at most `block` F32) is held at a time.
+///
+/// K/V are strided, not contiguous: head `h`'s row at
+/// position `p` starts at `key_start + p * stride` in
+/// `keys` (same for `values` with `value_start`). This is
+/// the [`KvCache`] layout — `key_start = h * head_dim`,
+/// `stride = kv_heads * head_dim` — so the batched model
+/// path reads K/V straight from the cache with no gather
+/// copies. For contiguous K/V, pass `key_start = 0`,
+/// `value_start = 0`, `stride = head_dim`.
+///
+/// The per-row scores use the registry-dispatched dot
+/// product (AVX2/NEON where available); the V accumulation
+/// is a plain loop the compiler vectorizes.
+///
+/// Errors with [`EngineError::InvalidShape`] when
+/// `head_dim` or `block` is zero, `positions` is zero,
+/// `q`/`out` do not have length `head_dim`, `stride` is
+/// smaller than `head_dim` (rows would overlap), or the
+/// strided rows would run past the end of `keys`/`values`
+/// (checked arithmetic).
+#[allow(clippy::too_many_arguments)]
+pub fn attend_blocked(
+    q: &[f32],
+    keys: &[f32],
+    key_start: usize,
+    values: &[f32],
+    value_start: usize,
+    stride: usize,
+    positions: usize,
+    head_dim: usize,
+    block: usize,
+    out: &mut [f32],
+) -> Result<(), EngineError> {
+    if out.len() != head_dim {
+        return Err(EngineError::InvalidShape {
+            what: "attend_blocked".to_string(),
+            shape: vec![out.len(), head_dim],
+            reason: format!("out must have length head_dim = {head_dim}"),
+        });
+    }
+    let mut state = OnlineSoftmax::new(head_dim);
+    attend_blocked_into(
+        q,
+        keys,
+        key_start,
+        values,
+        value_start,
+        stride,
+        positions,
+        head_dim,
+        block,
+        &mut state,
+    )?;
+    state.finish(out)
 }

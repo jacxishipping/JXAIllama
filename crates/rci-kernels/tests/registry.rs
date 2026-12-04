@@ -62,9 +62,19 @@ fn ineligible_optimized_candidate_is_never_selected() {
         .find(|e| e.candidate == "gemm-avx512")
         .unwrap();
     assert!(!gemm_avx512.eligible);
+    // The reason depends on the build: on x86-64 the
+    // implementation is in the build but the `avx512vl`
+    // feature is missing; off x86-64 the implementation is
+    // not in this build at all, which is reported first.
+    #[cfg(target_arch = "x86_64")]
     assert_eq!(
         gemm_avx512.reason.as_deref(),
         Some("missing features: avx512vl")
+    );
+    #[cfg(not(target_arch = "x86_64"))]
+    assert_eq!(
+        gemm_avx512.reason.as_deref(),
+        Some("implementation not in this build")
     );
 }
 
@@ -245,5 +255,76 @@ fn detected_features_select_avx2_on_x86_64() {
         }
         let text = registry.report(&features).to_text();
         assert!(text.contains("gemm: gemm-scalar (Scalar)"));
+    }
+}
+
+#[test]
+fn quantized_ops_are_registered_with_scalar_and_simd_candidates() {
+    // M4 Slice 3: the registry records the dispatch decision
+    // for the quantized dot/GEMM in rci-quant.
+    let registry = Registry::default_registry();
+    assert_eq!(KernelOp::QuantDot.name(), "qdot");
+    assert_eq!(KernelOp::QuantGemm.name(), "qgemm");
+    for (op, scalar_name, avx2_name, neon_name) in [
+        (KernelOp::QuantDot, "qdot-scalar", "qdot-avx2", "qdot-neon"),
+        (
+            KernelOp::QuantGemm,
+            "qgemm-scalar",
+            "qgemm-avx2",
+            "qgemm-neon",
+        ),
+    ] {
+        // M5 Slice 3: QuantGemm also has an AVX-512 tiled
+        // candidate at priority 11, above the AVX2 one.
+        if op == KernelOp::QuantGemm {
+            let candidate = registry
+                .candidates_for(op)
+                .into_iter()
+                .find(|c| c.name == "qgemm-avx512")
+                .expect("qgemm-avx512 candidate missing from the registry");
+            assert_eq!(candidate.requires, ["avx512f", "fma"]);
+            assert_eq!(candidate.priority, 11);
+        }
+        // Scalar candidate: always available, selected with
+        // no features.
+        let selected = registry.select_or_scalar(op, &FeatureSet::empty());
+        assert_eq!(selected.backend, KernelBackend::Scalar);
+        assert_eq!(selected.name, scalar_name);
+        // Both SIMD descriptors are registered with the
+        // right requirements and priority.
+        for (name, requires) in [(avx2_name, vec!["avx2", "fma"]), (neon_name, vec!["neon"])] {
+            let candidate = registry
+                .candidates_for(op)
+                .into_iter()
+                .find(|c| c.name == name)
+                .unwrap_or_else(|| panic!("candidate {name} missing from the registry"));
+            assert_eq!(candidate.requires, requires.as_slice());
+            assert_eq!(candidate.priority, 10);
+        }
+    }
+    // With all features, the SIMD candidate wins on its home
+    // architecture (the other one is not in this build).
+    let all = all_features();
+    #[cfg(target_arch = "x86_64")]
+    {
+        assert_eq!(
+            registry.select_or_scalar(KernelOp::QuantDot, &all).name,
+            "qdot-avx2"
+        );
+        assert_eq!(
+            registry.select_or_scalar(KernelOp::QuantGemm, &all).name,
+            "qgemm-avx512"
+        );
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        assert_eq!(
+            registry.select_or_scalar(KernelOp::QuantDot, &all).name,
+            "qdot-neon"
+        );
+        assert_eq!(
+            registry.select_or_scalar(KernelOp::QuantGemm, &all).name,
+            "qgemm-neon"
+        );
     }
 }

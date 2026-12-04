@@ -445,3 +445,55 @@ fn tensor_requirement_matching() {
     assert!(!TensorRequirement::BlockSuffix("attn_norm.weight").matches("blk.x.attn_norm.weight"));
     assert!(!TensorRequirement::BlockSuffix("attn_norm.weight").matches("blk.0.attn_q.weight"));
 }
+
+// ---------------------------------------------------------------------
+// M4: the rci-quant descriptor table and the GGUF parser's ggml type
+// table must agree on block layout, so the two tables cannot drift
+// apart silently. rci-quant cannot depend on rci-gguf (layering),
+// so the check lives here, where both crates are visible.
+// ---------------------------------------------------------------------
+
+#[test]
+fn quant_descriptors_agree_with_gguf_type_table() {
+    use rci_quant::descriptor;
+    use rci_tensor::DType;
+
+    for (dtype, gguf_type) in [
+        (DType::Q8_0, GgufType::Q8_0),
+        (DType::Q4_0, GgufType::Q4_0),
+        (DType::F16, GgufType::F16),
+        (DType::F32, GgufType::F32),
+    ] {
+        let desc = descriptor(dtype).expect("descriptor for a supported dtype");
+        let (elements, bytes) = gguf_type.block();
+        assert_eq!(
+            (desc.block_elements as u64, desc.block_bytes as u64),
+            (elements, bytes),
+            "{dtype:?} descriptor disagrees with the GGUF type table"
+        );
+    }
+}
+
+#[test]
+fn gguf_table_pins_block_sizes_for_unsupported_quant_types() {
+    use rci_quant::descriptor;
+
+    // Spot-checks on the GGUF table for types rci-quant does
+    // not implement: if either table changes, the descriptor
+    // cross-check above (or this test) catches the drift.
+    // K-quants and IQ variants are 256-element blocks; the
+    // Q4_1/Q5_x/Q8_1 family are 32-element blocks.
+    assert_eq!(GgufType::Q4_1.block(), (32, 20));
+    assert_eq!(GgufType::Q5_0.block(), (32, 22));
+    assert_eq!(GgufType::Q8_1.block(), (32, 36));
+    assert_eq!(GgufType::Q2K.block(), (256, 84));
+    assert_eq!(GgufType::Q4K.block(), (256, 144));
+    assert_eq!(GgufType::Q8K.block(), (256, 292));
+    assert_eq!(GgufType::Iq4Xs.block(), (256, 136));
+    assert_eq!(GgufType::Iq2Xs.block(), (256, 74));
+
+    // And the plain types that exist in DType but have no
+    // quant descriptor are rejected explicitly.
+    assert_eq!(descriptor(rci_tensor::DType::Bf16), None);
+    assert_eq!(descriptor(rci_tensor::DType::F64), None);
+}

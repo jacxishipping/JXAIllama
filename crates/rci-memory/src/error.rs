@@ -38,4 +38,23 @@ pub enum MemoryError {
     /// A model does not fit in the available memory.
     #[error("insufficient memory: need {required} bytes, {available} available")]
     InsufficientMemory { required: u64, available: u64 },
+
+    /// A KV block pool cannot grow any further.
+    #[error("KV block pool exhausted: capacity is {capacity} blocks")]
+    BlockPoolExhausted { capacity: usize },
+
+    /// A KV block pool was created with a zero block size or
+    /// a zero capacity.
+    #[error(
+        "invalid KV block pool: block_floats {block_floats}, capacity {capacity} (both must be non-zero)"
+    )]
+    InvalidBlockPool {
+        block_floats: usize,
+        capacity: usize,
+    },
+
+    /// A KV block id is out of range or refers to a block
+    /// that is already free.
+    #[error("invalid KV block id {id}: out of range or already freed")]
+    InvalidBlockId { id: usize },
 }

@@ -1,6 +1,6 @@
 use rci_memory::{
-    AlignedBuffer, Arena, MappedFile, MemoryError, MemoryMetrics, Workspace, check_admission,
-    estimate, system_available_bytes,
+    AlignedBuffer, Arena, KvBlockPool, MappedFile, MemoryError, MemoryMetrics, Workspace,
+    check_admission, estimate, system_available_bytes,
 };
 use std::io::Write as _;
 
@@ -171,4 +171,71 @@ fn metrics_snapshot() {
     assert_eq!(snap.arena_allocated, 1000);
     metrics.remove_mapped(4096);
     assert_eq!(metrics.snapshot().mapped_bytes, 0);
+}
+
+// ---------------------------------------------------------------- KvBlockPool (M6 Slice 1)
+
+#[test]
+fn kv_block_pool_allocate_free_reuse() {
+    let mut pool = KvBlockPool::new(32, 4).unwrap();
+    assert_eq!(pool.block_floats(), 32);
+    assert_eq!(pool.capacity(), 4);
+    assert_eq!(pool.allocated(), 0);
+    assert_eq!(pool.free_count(), 4);
+    assert_eq!(pool.peak(), 0);
+
+    let a = pool.allocate().unwrap();
+    let b = pool.allocate().unwrap();
+    let c = pool.allocate().unwrap();
+    assert_ne!(a, b);
+    assert_ne!(b, c);
+    assert_ne!(a, c);
+    assert_eq!(pool.allocated(), 3);
+    assert_eq!(pool.peak(), 3);
+    assert_eq!(pool.free_count(), 1);
+
+    // Write through one block, free it, re-allocate: the
+    // freed id comes back, zeroed.
+    pool.block_mut(b).unwrap().fill(7.0);
+    assert_eq!(pool.block(b).unwrap()[0], 7.0);
+    pool.free(b).unwrap();
+    assert_eq!(pool.allocated(), 2);
+    assert_eq!(pool.block(b), None); // freed: not readable
+    let d = pool.allocate().unwrap();
+    assert_eq!(d, b);
+    assert_eq!(pool.block(d).unwrap()[0], 0.0);
+    assert_eq!(pool.allocated(), 3);
+    assert_eq!(pool.peak(), 3);
+    let _ = (a, c);
+}
+
+#[test]
+fn kv_block_pool_exhaustion_is_controlled() {
+    let mut pool = KvBlockPool::new(8, 2).unwrap();
+    let _a = pool.allocate().unwrap();
+    let b = pool.allocate().unwrap();
+    let err = pool.allocate();
+    assert!(err.is_err(), "third allocate past capacity must fail");
+    assert!(matches!(
+        err,
+        Err(MemoryError::BlockPoolExhausted { capacity: 2 })
+    ));
+    assert_eq!(pool.allocated(), 2);
+    // Freeing one block makes room again.
+    pool.free(b).unwrap();
+    assert!(pool.allocate().is_ok());
+}
+
+#[test]
+fn kv_block_pool_rejects_bad_ids_and_args() {
+    assert!(KvBlockPool::new(0, 4).is_err());
+    assert!(KvBlockPool::new(32, 0).is_err());
+    let mut pool = KvBlockPool::new(8, 2).unwrap();
+    let a = pool.allocate().unwrap();
+    // Double-free is an error.
+    pool.free(a).unwrap();
+    assert!(matches!(
+        pool.free(a),
+        Err(MemoryError::InvalidBlockId { .. })
+    ));
 }

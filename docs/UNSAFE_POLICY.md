@@ -1,8 +1,8 @@
 # Unsafe-Code Policy
 
-## Unsafe-code inventory (audited M3 Slice 3, 2026-12-01)
+## Unsafe-code inventory (audited M5, 2026-12-04)
 
-Exactly twenty-four `unsafe` blocks exist in the workspace:
+Exactly forty-two `unsafe` blocks exist in the workspace:
 
 1. `crates/rci-memory/src/mmap.rs`: the `memmap2`
    `MmapOptions::map` call, which is an `unsafe fn` in
@@ -194,6 +194,53 @@ Exactly twenty-four `unsafe` blocks exist in the workspace:
      to `0.0`, matching the scalar kernel; `neon`
      confirmed by the caller (see above); no shared
      mutable state.
+7. `crates/rci-quant/src/dot.rs` — four blocks, in the AVX2
+   Q8_0 dot products (M4 Slice 2); `crates/rci-quant/src/
+   gemm.rs` — eight blocks, in the AVX2 Q8_0 GEMM (M4 Slice
+   3) and the AVX2/AVX-512 tiled GEMMs (M5 Slice 3);
+   `crates/rci-quant/src/neon.rs` — six further blocks,
+   in the NEON Q8_0 dot products and GEMM (M4 Slices 2–3).
+   Each block carries its 6-point safety case in a comment
+   at the block; the cases are summarised here:
+   - `dot_q8_0_avx2_qq`/`dot_q8_0_avx2_qf` call sites and
+     inner loops: `a`/`b` block slices are validated to
+     the exact expected length (`blocks * 34`) before
+     dispatch; per-block widening reads only block
+     offsets 2..34; the `x` loads in the `qf` variant
+     stay inside their 32-element block; only unaligned
+     `loadu` is used; `avx2`+`fma` confirmed with
+     `is_x86_feature_detected!` (and by the dispatch,
+     which checks the same features); pure functions
+     over caller-owned slices.
+   - `gemm_q8_0_avx2` call site and inner loop: row
+     slices are validated to `cols * 34 / 32` bytes and
+     `x`/`y` to their matrix sizes; the 32-element stack
+     buffer `w_buf` is written by four 8-lane stores
+     and read back by 8-lane broadcasts — never
+     indexed out of bounds; `avx2`+`fma` confirmed as
+     above; `y` rows are written once per `(i, j)` tile
+     and the alpha/beta accumulation is in registers.
+   - `gemm_q8_0_avx2_tiled` / `gemm_q8_0_avx512` call
+     sites, tiled inner loops and the AVX-512 dequant
+     helper (M5 Slice 3, five blocks): validated
+     lengths as above, plus the tileability
+     precondition (`rows % 4 == 0`, `n % 16 == 0` AVX2
+     / `n % 32 == 0` AVX-512) checked by the wrapper
+     before the inner call, so every `j0 + r` and
+     `c0 + 8/16` index is in bounds; the 4 x 32 stack
+     buffer `w_buf` is written by 8-/16-lane stores
+     and read back by broadcasts; each `y` element is
+     written once, after its accumulation over all
+     k-blocks is complete; `avx2`+`fma` /
+     `avx512f`+`fma` confirmed with
+     `is_x86_feature_detected!` (and by the dispatch);
+     `weight`/`x` only read.
+   - NEON dot/GEMM call sites and inner functions:
+     same shape as the NEON GEMV case (item 6) —
+     `vld1q_s8`/`vld1q_f32` unaligned loads inside
+     validated block slices, `vst1q_f32` to the fixed
+     32-element `w_buf` in the GEMM, `neon` confirmed
+     by the caller and by the AArch64-only dispatch.
 
    No other crate contains `unsafe` — rci-tensor, rci-gguf,
    rci-hardware and rci-bench are safe Rust throughout.

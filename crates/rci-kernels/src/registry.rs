@@ -37,11 +37,21 @@ pub enum KernelOp {
     RmsNorm,
     Sigmoid,
     Silu,
+    /// Quantized dot product (Q8_0·Q8_0, Q4_0·Q4_0,
+    /// Q8_0·F32, Q4_0·F32) — the implementation lives in
+    /// `rci-quant`; the registry records the dispatch
+    /// decision (M4 Slice 3).
+    QuantDot,
+    /// Quantized matrix-matrix product (Q8_0/Q4_0 weight ×
+    /// F32 matrix) — the implementation lives in
+    /// `rci-quant`; the registry records the dispatch
+    /// decision (M4 Slice 3).
+    QuantGemm,
 }
 
 impl KernelOp {
     /// All operations the registry knows, in a stable order.
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 10] = [
         Self::Add,
         Self::Mul,
         Self::Dot,
@@ -50,6 +60,8 @@ impl KernelOp {
         Self::RmsNorm,
         Self::Sigmoid,
         Self::Silu,
+        Self::QuantDot,
+        Self::QuantGemm,
     ];
 
     /// Human-readable name.
@@ -64,6 +76,8 @@ impl KernelOp {
             Self::RmsNorm => "rmsnorm",
             Self::Sigmoid => "sigmoid",
             Self::Silu => "silu",
+            Self::QuantDot => "qdot",
+            Self::QuantGemm => "qgemm",
         }
     }
 }
@@ -242,7 +256,7 @@ impl Registry {
         // are not in this build, so they can never be
         // selected there. SVE is still a descriptor only —
         // no SVE hardware is available to test on.
-        let optimized: [KernelCandidate; 9] = [
+        let optimized: [KernelCandidate; 14] = [
             KernelCandidate {
                 op: KernelOp::Gemm,
                 name: "gemm-avx512",
@@ -310,6 +324,51 @@ impl Registry {
             KernelCandidate {
                 op: KernelOp::RmsNorm,
                 name: "rmsnorm-neon",
+                backend: KernelBackend::Neon,
+                requires: &["neon"],
+                priority: 10,
+                available: cfg!(target_arch = "aarch64"),
+            },
+            // Quantized ops (M4 Slice 3): the implementations
+            // live in rci-quant; these descriptors record the
+            // dispatch decision. Q4_0 has no SIMD kernel, so
+            // the AVX2/NEON candidates cover Q8_0 only — the
+            // scalar candidate always remains for Q4_0.
+            KernelCandidate {
+                op: KernelOp::QuantDot,
+                name: "qdot-avx2",
+                backend: KernelBackend::Avx2,
+                requires: &["avx2", "fma"],
+                priority: 10,
+                available: cfg!(target_arch = "x86_64"),
+            },
+            KernelCandidate {
+                op: KernelOp::QuantDot,
+                name: "qdot-neon",
+                backend: KernelBackend::Neon,
+                requires: &["neon"],
+                priority: 10,
+                available: cfg!(target_arch = "aarch64"),
+            },
+            KernelCandidate {
+                op: KernelOp::QuantGemm,
+                name: "qgemm-avx512",
+                backend: KernelBackend::Avx512,
+                requires: &["avx512f", "fma"],
+                priority: 11,
+                available: cfg!(target_arch = "x86_64"),
+            },
+            KernelCandidate {
+                op: KernelOp::QuantGemm,
+                name: "qgemm-avx2",
+                backend: KernelBackend::Avx2,
+                requires: &["avx2", "fma"],
+                priority: 10,
+                available: cfg!(target_arch = "x86_64"),
+            },
+            KernelCandidate {
+                op: KernelOp::QuantGemm,
+                name: "qgemm-neon",
                 backend: KernelBackend::Neon,
                 requires: &["neon"],
                 priority: 10,
@@ -640,6 +699,8 @@ fn scalar_name(op: KernelOp) -> &'static str {
         KernelOp::RmsNorm => "rmsnorm-scalar",
         KernelOp::Sigmoid => "sigmoid-scalar",
         KernelOp::Silu => "silu-scalar",
+        KernelOp::QuantDot => "qdot-scalar",
+        KernelOp::QuantGemm => "qgemm-scalar",
     }
 }
 

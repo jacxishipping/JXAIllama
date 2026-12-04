@@ -13,16 +13,22 @@
 //! `|actual - expected| <= 1e-4 * max(1.0, |expected|)`;
 //! the `1.0` floor keeps near-zero results meaningful.
 
-use rci_kernels::{
-    FeatureSet, GemmCall, GemmDims, GemvCall, KernelBackend, KernelOp, Registry, dot, gemm, gemv,
-    rmsnorm,
-};
+// Only the dispatch fallback test runs off x86-64, and it
+// uses the registry methods plus GemmCall — the free
+// functions and helpers below are x86-64-only, so they are
+// gated the same way as the tests that use them (otherwise
+// AArch64 clippy reports them as unused).
+use rci_kernels::{FeatureSet, GemmCall, GemmDims, KernelBackend, KernelOp, Registry};
+
+#[cfg(target_arch = "x86_64")]
+use rci_kernels::{GemvCall, dot, gemm, gemv, rmsnorm};
 
 #[cfg(target_arch = "x86_64")]
 use rci_kernels::{dot_avx2, gemm_avx2, gemv_avx2, rmsnorm_avx2};
 
 /// Deterministic pseudo-random values in [-1, 1); no new
 /// dev-dependency, same sequence on every run.
+#[cfg(target_arch = "x86_64")]
 fn rand_vec(len: usize, seed: u64) -> Vec<f32> {
     let mut state = seed;
     (0..len)
@@ -38,6 +44,7 @@ fn rand_vec(len: usize, seed: u64) -> Vec<f32> {
 
 /// Tolerance: 1e-4 relative to the scalar result's
 /// magnitude, floored at 1.0 (see the module docs).
+#[cfg(target_arch = "x86_64")]
 fn assert_close(actual: f32, expected: f32) {
     let allowed = 1e-4 * expected.abs().max(1.0);
     assert!(
@@ -47,6 +54,7 @@ fn assert_close(actual: f32, expected: f32) {
     );
 }
 
+#[cfg(target_arch = "x86_64")]
 fn assert_close_slice(actual: &[f32], expected: &[f32]) {
     assert_eq!(actual.len(), expected.len());
     for (i, (&a, &e)) in actual.iter().zip(expected.iter()).enumerate() {
@@ -308,6 +316,15 @@ fn dispatch_selects_avx2_on_this_machine() {
         assert_eq!(selected.backend, KernelBackend::Avx2, "op {op:?}");
         assert!(selected.available);
     }
+    // M4: the quantized dot selects AVX2 (Q8_0 kernel).
+    let qdot = registry.select_or_scalar(KernelOp::QuantDot, &features);
+    assert_eq!(qdot.backend, KernelBackend::Avx2, "op QuantDot");
+    assert!(qdot.available);
+    // M5 Slice 3: the quantized GEMM selects AVX-512 (the
+    // tiled kernel, priority 11, above qgemm-avx2's 10).
+    let qgemm = registry.select_or_scalar(KernelOp::QuantGemm, &features);
+    assert_eq!(qgemm.backend, KernelBackend::Avx512, "op QuantGemm");
+    assert!(qgemm.available);
     // GEMM selects AVX-512 on this machine: gemm-avx512 has
     // priority 20, above gemm-avx2's 10 (M3 Slice 5 wiring).
     let gemm = registry.select_or_scalar(KernelOp::Gemm, &features);

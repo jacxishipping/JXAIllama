@@ -104,3 +104,28 @@ pub fn silu(x: &[f32], out: &mut [f32]) -> Result<(), KernelError> {
     }
     Ok(())
 }
+
+/// `gate[i] = silu(gate[i]) * up[i]` (fused SwiGLU gate),
+/// in place, the scalar reference (M5 Slice 4). One pass
+/// over the inputs: the unfused form (`silu` then `mul`)
+/// reads `gate` twice and writes an intermediate; this
+/// reads each input once and writes `gate` once. In place
+/// because the batched and token paths both consume the
+/// gate buffer as the down-projection input afterwards —
+/// and because the aliased form is the one the callers
+/// need (each element is read before it is written).
+pub fn silu_mul(gate: &mut [f32], up: &[f32]) -> Result<(), KernelError> {
+    if gate.len() != up.len() {
+        return Err(KernelError::ShapeMismatch {
+            a: "gate",
+            a_len: gate.len(),
+            b: "up",
+            b_len: up.len(),
+        });
+    }
+    for i in 0..gate.len() {
+        let g = gate[i];
+        gate[i] = g / (1.0 + (-g).exp()) * up[i];
+    }
+    Ok(())
+}

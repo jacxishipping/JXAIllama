@@ -318,6 +318,8 @@ fn dispatch_selects_neon_on_aarch64() {
         KernelOp::Gemv,
         KernelOp::Gemm,
         KernelOp::RmsNorm,
+        KernelOp::QuantDot,
+        KernelOp::QuantGemm,
     ] {
         let selected = registry.select_or_scalar(op, &features);
         assert_eq!(selected.backend, KernelBackend::Neon, "op {op:?}");
@@ -412,16 +414,27 @@ fn neon_candidates_not_selectable_off_aarch64() {
         KernelOp::Gemv,
         KernelOp::Gemm,
         KernelOp::RmsNorm,
+        KernelOp::QuantDot,
+        KernelOp::QuantGemm,
     ] {
         let selected = registry.select_or_scalar(op, &neon_only);
         assert_eq!(selected.backend, KernelBackend::Scalar, "op {op:?}");
     }
-    for name in ["dot-neon", "gemv-neon", "gemm-neon", "rmsnorm-neon"] {
+    for name in [
+        "dot-neon",
+        "gemv-neon",
+        "gemm-neon",
+        "rmsnorm-neon",
+        "qdot-neon",
+        "qgemm-neon",
+    ] {
         let candidate = registry
             .candidates_for(match name {
                 "dot-neon" => KernelOp::Dot,
                 "gemv-neon" => KernelOp::Gemv,
                 "gemm-neon" => KernelOp::Gemm,
+                "qdot-neon" => KernelOp::QuantDot,
+                "qgemm-neon" => KernelOp::QuantGemm,
                 _ => KernelOp::RmsNorm,
             })
             .into_iter()
