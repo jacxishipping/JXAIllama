@@ -1,6 +1,6 @@
 use rci_memory::{
-    AlignedBuffer, Arena, KvBlockPool, MappedFile, MemoryError, MemoryMetrics, Workspace,
-    check_admission, estimate, system_available_bytes,
+    AlignedBuffer, Arena, KvBlockPool, MappedFile, MemoryError, MemoryMetrics, MemorySnapshot,
+    Workspace, check_admission, estimate, system_available_bytes,
 };
 use std::io::Write as _;
 
@@ -238,4 +238,99 @@ fn kv_block_pool_rejects_bad_ids_and_args() {
         pool.free(a),
         Err(MemoryError::InvalidBlockId { .. })
     ));
+}
+
+// ---------------------------------------------------------------- Session admission (M6 Slice 2)
+
+#[test]
+fn session_estimate_fits_and_margin() {
+    // Known availability: 1 GiB free, session needs 100 MiB
+    // KV + 50 MiB activations + 64 MiB overhead + 256 MiB
+    // margin = 470 MiB -> fits with 578 MiB to spare.
+    let est = rci_memory::estimate_session(
+        100 * 1024 * 1024,
+        50 * 1024 * 1024,
+        rci_memory::SESSION_MARGIN_BYTES,
+        Some(1024 * 1024 * 1024),
+    );
+    assert!(est.fits);
+    assert_eq!(
+        est.required_bytes,
+        100 * 1024 * 1024 + 50 * 1024 * 1024 + 64 * 1024 * 1024 + 256 * 1024 * 1024
+    );
+    assert!(est.margin_remaining.unwrap() > 0);
+    // Same session, only 400 MiB available -> does not fit.
+    let est = rci_memory::estimate_session(
+        100 * 1024 * 1024,
+        50 * 1024 * 1024,
+        rci_memory::SESSION_MARGIN_BYTES,
+        Some(400 * 1024 * 1024),
+    );
+    assert!(!est.fits);
+    assert!(est.margin_remaining.unwrap() < 0);
+    // Unknown availability -> fits is false, no margin.
+    let est = rci_memory::estimate_session(1, 1, 0, None);
+    assert!(!est.fits);
+    assert_eq!(est.margin_remaining, None);
+    // Absurd sizes saturate instead of wrapping: required
+    // sticks at u64::MAX, which exceeds any real
+    // availability, so it does not fit.
+    let est = rci_memory::estimate_session(u64::MAX, u64::MAX, u64::MAX, Some(u64::MAX - 1));
+    assert_eq!(est.required_bytes, u64::MAX);
+    assert!(!est.fits);
+}
+
+#[test]
+fn admit_session_rejects_when_it_does_not_fit() {
+    // A session that cannot fit on any machine.
+    let err = rci_memory::admit_session(u64::MAX / 2, u64::MAX / 2, 0);
+    assert!(matches!(err, Err(MemoryError::InsufficientMemory { .. })));
+    // A tiny session fits on this machine (availability is
+    // known here, and 1 KiB + overhead + margin is far
+    // below it).
+    assert!(rci_memory::admit_session(1024, 1024, 0).is_ok());
+}
+
+// ---------------------------------------------------------------- Process metrics (M6 Slice 2)
+
+#[test]
+fn process_metrics_read_real_values() {
+    // Touch memory so the process has a resident set and
+    // faults to report.
+    let v: Vec<u8> = vec![7; 8 * 1024 * 1024];
+    std::hint::black_box(&v);
+    let mut metrics = MemoryMetrics::new();
+    metrics.refresh_process();
+    let snap = metrics.snapshot();
+    #[cfg(target_os = "linux")]
+    {
+        // VmHWM is reported faithfully on native Linux
+        // and under qemu-user alike.
+        assert!(snap.peak_rss_bytes > 0, "VmHWM should be readable");
+        // No absolute assertion on the fault counters:
+        // qemu-user synthesizes /proc/self/stat with
+        // minflt/majflt zeroed (verified 2026-12-04 with a
+        // standalone aarch64 binary under qemu: VmHWM
+        // 19240 kB, minflt 0, majflt 0, after an 8 MiB
+        // allocation), so "allocating faults pages in"
+        // does not hold there. The counters are read
+        // faithfully — they are just 0 under emulation.
+        // Monotonicity still holds everywhere.
+        let mut metrics2 = MemoryMetrics::new();
+        metrics2.refresh_process();
+        let snap2 = metrics2.snapshot();
+        assert!(snap2.page_faults_minor >= snap.page_faults_minor);
+        assert!(snap2.page_faults_major >= snap.page_faults_major);
+        // Snapshot round-trips through serde (the report
+        // format), including the new fields.
+        let json = serde_json::to_string(&snap).unwrap();
+        let back: MemorySnapshot = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, snap);
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        assert_eq!(snap.peak_rss_bytes, 0);
+        assert_eq!(snap.page_faults_minor, 0);
+        assert_eq!(snap.page_faults_major, 0);
+    }
 }

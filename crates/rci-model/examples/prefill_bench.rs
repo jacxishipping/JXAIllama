@@ -45,8 +45,10 @@ const LENGTHS: [usize; 3] = [32, 128, 512];
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
+    let preload = args.iter().any(|a| a == "--preload");
     let model_path = args
-        .first()
+        .iter()
+        .find(|a| *a != "--preload")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("models/tinyllama-1.1b-chat-v1.0.Q8_0.gguf"));
 
@@ -57,7 +59,7 @@ fn main() -> ExitCode {
         );
         return ExitCode::from(2);
     }
-    match run(&model_path) {
+    match run(&model_path, preload) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("error: {e}");
@@ -66,7 +68,7 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(model_path: &Path) -> Result<(), String> {
+fn run(model_path: &Path, preload: bool) -> Result<(), String> {
     let gguf = rci_gguf::parse_file(model_path)
         .map_err(|e| format!("failed to parse GGUF metadata: {e}"))?;
     let weight_bytes: u64 = gguf.tensors.iter().map(|t| t.byte_length).sum();
@@ -88,8 +90,11 @@ fn run(model_path: &Path) -> Result<(), String> {
     );
     println!("prompt text: {} tokens available", tokens.len());
 
-    let model = LlamaModel::load(model_path, LlamaConfig::default())
+    let started = Instant::now();
+    let model = LlamaModel::load(model_path, LlamaConfig::with_preload(preload))
         .map_err(|e| format!("failed to load model: {e}"))?;
+    let load_elapsed = started.elapsed().as_secs_f32();
+    println!("load: {load_elapsed:.2}s (preload: {preload})");
     println!("dispatch:\n{}", model.dispatch_report().to_text());
 
     // Warmup: one short prefill so the mmap pages and code
@@ -98,9 +103,20 @@ fn run(model_path: &Path) -> Result<(), String> {
         let mut session = model
             .create_session()
             .map_err(|e| format!("failed to create session: {e}"))?;
+        println!(
+            "session bound: {:.1} MiB KV worst case + {:.1} MiB activations at 2048 tokens",
+            session.cache_capacity_bytes() as f32 / (1 << 20) as f32,
+            model.activation_bytes(2048) as f32 / (1 << 20) as f32
+        );
+        let warmup_started = Instant::now();
         session
             .prefill_tokens(&tokens[..32])
             .map_err(|e| format!("warmup prefill failed: {e}"))?;
+        let warmup_elapsed = warmup_started.elapsed().as_secs_f32();
+        println!(
+            "warmup (first) prefill 32 tokens: {:.2} tok/s ({warmup_elapsed:.2}s)",
+            32.0 / warmup_elapsed
+        );
     }
 
     for &len in &LENGTHS {

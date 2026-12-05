@@ -862,3 +862,53 @@ fn reference_f32_mode_agrees_with_quantized_logits() {
         "greedy next token must agree between the two paths"
     );
 }
+
+// ---------------------------------------------------------------- M6 Slice 2: admission, metrics, preload
+
+#[test]
+fn activation_bytes_matches_buffer_inventory() {
+    // TinyLlama dims: hidden 2048, kv_dim 256, ff 5632,
+    // head_dim 64. Per-token floats = 7*2048 + 2*256 +
+    // 2*5632 = 26,112; batch fixed = 2048 + 5632 = 7,680;
+    // token fixed = 5*2048 + 2*256 + 2*5632 + 5632 + 64
+    // = 27,712; token gather = 2 * n * 64.
+    let Some(model) = load_real_model(LlamaConfig::default()) else {
+        return;
+    };
+    assert_eq!(model.activation_bytes(32), 3_500_288);
+    assert_eq!(model.activation_bytes(2048), 215_099_648);
+}
+
+#[test]
+fn session_admission_fits_on_this_machine() {
+    let Some(model) = load_real_model(LlamaConfig::default()) else {
+        return;
+    };
+    let session = model.create_session().unwrap();
+    // Worst-case pool: 22 layers x ceil(2048/16) x 2
+    // (K+V) = 5632 blocks of 4096 floats (16 positions x
+    // 4 KV heads x 64 head_dim) = 92,274,688 bytes at
+    // capacity; nothing allocated yet (lazy), so the live
+    // byte count is 0 — cache_blocks reports live bytes,
+    // not capacity bytes.
+    assert_eq!(session.cache_blocks(), (0, 5632, 0));
+    let (_, capacity, _) = session.cache_blocks();
+    assert_eq!(capacity * 4096 * 4, 92_274_688);
+}
+
+#[test]
+fn preload_does_not_change_results() {
+    // Preload changes page-in timing only: the same
+    // prompt must give bitwise-identical logits.
+    let Some(plain) = load_real_model(LlamaConfig::default()) else {
+        return;
+    };
+    let Some(preloaded) = load_real_model(LlamaConfig::with_preload(true)) else {
+        return;
+    };
+    let mut s_plain = plain.create_session().unwrap();
+    let mut s_pre = preloaded.create_session().unwrap();
+    let a = s_plain.prefill_tokens(&[1, 259, 13]).unwrap();
+    let b = s_pre.prefill_tokens(&[1, 259, 13]).unwrap();
+    assert_eq!(a.logits, b.logits);
+}

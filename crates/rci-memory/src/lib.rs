@@ -19,7 +19,10 @@ pub mod mmap;
 pub mod planner;
 pub mod workspace;
 
-pub use admission::{LoadEstimate, check_admission, estimate, system_available_bytes};
+pub use admission::{
+    ADMISSION_OVERHEAD_BYTES, LoadEstimate, SESSION_MARGIN_BYTES, SessionEstimate, admit_session,
+    check_admission, estimate, estimate_session, system_available_bytes,
+};
 pub use arena::{Arena, ArenaHandle};
 pub use buffer::{AlignedBuffer, MAX_ALIGNMENT, align_up, check_alignment};
 pub use error::MemoryError;

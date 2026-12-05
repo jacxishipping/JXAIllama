@@ -102,6 +102,16 @@ pub struct LlamaConfig {
     /// that difference (perplexity evaluation). It is
     /// slower and must not be used for serving.
     pub reference_f32: bool,
+    /// Preload the model file into the page cache at load
+    /// time (M6 Slice 2).
+    ///
+    /// When `true`, the whole file is faulted in with
+    /// `madvise(WILLNEED)` / read-ahead before load returns,
+    /// so the first prefill does not pay disk reads. When
+    /// `false` (the default), pages fault in on first use.
+    /// Preload costs load time and resident memory up
+    /// front; it changes no result, only timing.
+    pub preload: bool,
 }
 
 impl Default for LlamaConfig {
@@ -109,6 +119,7 @@ impl Default for LlamaConfig {
         Self {
             max_seq_len: 2048,
             reference_f32: false,
+            preload: false,
         }
     }
 }
@@ -131,6 +142,17 @@ impl LlamaConfig {
     pub fn with_reference_f32(reference_f32: bool) -> Self {
         Self {
             reference_f32,
+            ..Self::default()
+        }
+    }
+
+    /// A config with file preloading enabled or disabled
+    /// (see the `preload` field docs). Constructor-style:
+    /// other fields take their defaults.
+    #[must_use]
+    pub fn with_preload(preload: bool) -> Self {
+        Self {
+            preload,
             ..Self::default()
         }
     }
@@ -590,9 +612,11 @@ impl LlamaModel {
     /// [`EngineError::InvalidShape`] from validation (see
     /// [`validate_llama_model`]).
     pub fn load(path: &Path, config: LlamaConfig) -> Result<Self, EngineError> {
-        let mapped = MappedFile::open(path).map_err(|e| EngineError::ExecutionFailed {
-            op: "LlamaModel::load".to_string(),
-            reason: format!("cannot memory-map model file '{}': {e}", path.display()),
+        let mapped = MappedFile::open_with_preload(path, config.preload).map_err(|e| {
+            EngineError::ExecutionFailed {
+                op: "LlamaModel::load".to_string(),
+                reason: format!("cannot memory-map model file '{}': {e}", path.display()),
+            }
         })?;
         let gguf = rci_gguf::parse(mapped.as_bytes()).map_err(|e| match e {
             rci_gguf::GgufError::UnsupportedVersion(version) => {
@@ -693,6 +717,32 @@ impl LlamaModel {
             self.dims.head_dim,
             worst_blocks,
         )?;
+        // Admission (M6 Slice 2): the session must fit
+        // before it starts allocating. KV is the pool
+        // capacity (the worst case); activations are the
+        // largest single prefill this session could be
+        // asked to do (max_seq tokens). The weights are
+        // already mapped, so they are not counted again —
+        // but they are reflected in MemAvailable, which
+        // the check reads now.
+        let kv_bytes = (cache.pool_capacity() as u64)
+            .saturating_mul(cache.block_floats() as u64)
+            .saturating_mul(4);
+        let activation_bytes = self.activation_bytes(self.max_seq_len);
+        rci_memory::admit_session(kv_bytes, activation_bytes, rci_memory::SESSION_MARGIN_BYTES)
+            .map_err(|e| match e {
+                rci_memory::MemoryError::InsufficientMemory {
+                    required,
+                    available,
+                } => EngineError::InsufficientMemory {
+                    required,
+                    available,
+                },
+                other => EngineError::ExecutionFailed {
+                    op: "LlamaModel::create_session".to_string(),
+                    reason: other.to_string(),
+                },
+            })?;
         Ok(LlamaSession {
             model: self,
             cache,
@@ -700,6 +750,45 @@ impl LlamaModel {
             logits: vec![0.0; self.dims.vocab],
             scratch: Scratch::new(&self.dims, self.max_seq_len),
         })
+    }
+
+    /// Activation scratch bytes for a prefill of `n`
+    /// tokens (M6 Slice 2): the `BatchScratch` buffers
+    /// sized to `n` plus the token-path `Scratch` (whose
+    /// gather buffers are sized to `n` as well).
+    ///
+    /// Per token: 7 × hidden (x, normed, t_buf, qkvt, q,
+    /// attn, proj) + 2 × kv_dim (k, v) + 2 × feed_forward
+    /// (gate_t, up_t); fixed: norm_w + gemm_scratch for
+    /// the batch path, and the token path's fixed buffers
+    /// plus 2 × n × head_dim of gather space. All
+    /// arithmetic saturates — an absurd `n` yields a
+    /// huge bound that fails admission instead of
+    /// wrapping.
+    #[must_use]
+    pub fn activation_bytes(&self, n: usize) -> u64 {
+        let dims = &self.dims;
+        let n = n as u64;
+        let hidden = dims.hidden as u64;
+        let kv_dim = dims.kv_dim as u64;
+        let ff = dims.feed_forward as u64;
+        let head_dim = dims.head_dim as u64;
+        let batch_per_token = 7u64
+            .saturating_mul(hidden)
+            .saturating_add(2u64.saturating_mul(kv_dim))
+            .saturating_add(2u64.saturating_mul(ff));
+        let batch_fixed = hidden.saturating_add(ff.max(hidden));
+        let batch = batch_per_token
+            .saturating_mul(n)
+            .saturating_add(batch_fixed);
+        let token_fixed = 5u64
+            .saturating_mul(hidden)
+            .saturating_add(2u64.saturating_mul(kv_dim))
+            .saturating_add(2u64.saturating_mul(ff))
+            .saturating_add(ff.max(hidden))
+            .saturating_add(head_dim);
+        let token = token_fixed.saturating_add(2u64.saturating_mul(n).saturating_mul(head_dim));
+        batch.saturating_add(token).saturating_mul(4) // f32
     }
 
     /// The extracted model metadata.
@@ -1878,6 +1967,15 @@ impl<'a> LlamaSession<'a> {
             self.cache.pool_capacity(),
             self.cache.allocated_blocks() * self.cache.block_floats() * size_of::<f32>(),
         )
+    }
+
+    /// Worst-case KV bytes for this session's pool capacity
+    /// (M6 Slice 2): `pool_capacity * block_floats * 4`.
+    /// This is the admission bound, not the live usage —
+    /// see [`cache_blocks`](Self::cache_blocks) for that.
+    #[must_use]
+    pub fn cache_capacity_bytes(&self) -> usize {
+        self.cache.pool_capacity() * self.cache.block_floats() * size_of::<f32>()
     }
 
     /// Logits of the most recent forward step, if any token

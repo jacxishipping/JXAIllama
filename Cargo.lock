@@ -819,6 +819,7 @@ dependencies = [
  "proptest",
  "rci-hardware",
  "serde",
+ "serde_json",
  "tempfile",
  "thiserror",
 ]
