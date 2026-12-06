@@ -1,8 +1,8 @@
 # Unsafe-Code Policy
 
-## Unsafe-code inventory (audited M5, 2026-12-04)
+## Unsafe-code inventory (audited M6 Slice 3, 2026-12-05)
 
-Exactly forty-two `unsafe` blocks exist in the workspace:
+Exactly forty-three `unsafe` blocks exist in the workspace:
 
 1. `crates/rci-memory/src/mmap.rs`: the `memmap2`
    `MmapOptions::map` call, which is an `unsafe fn` in
@@ -241,6 +241,22 @@ Exactly forty-two `unsafe` blocks exist in the workspace:
      validated block slices, `vst1q_f32` to the fixed
      32-element `w_buf` in the GEMM, `neon` confirmed
      by the caller and by the AArch64-only dispatch.
+8. `crates/rci-scheduler/src/pool.rs` — one block, in
+   `pin_current_thread` (M6 Slice 3), the
+   `sched_setaffinity` wrapper that pins a worker to
+   its core. The block carries its safety case in a
+   comment at the block; summarised here: the
+   `cpu_set_t` is a stack local (valid, aligned,
+   unaliased for the whole call); `core` was validated
+   `< CPU_SETSIZE` by `WorkerPool::with_affinity`
+   before any worker was spawned, so `CPU_SET` cannot
+   write out of bounds; no optional instruction is
+   involved (plain syscall); `sched_setaffinity(0,
+   ...)` affects only the calling thread. The other
+   `unsafe` uses in the crate are the `sched_getcpu`
+   calls in the tests and in the `affinity_report`
+   example, both argument-free reads of the calling
+   thread's CPU.
 
    No other crate contains `unsafe` — rci-tensor, rci-gguf,
    rci-hardware and rci-bench are safe Rust throughout.

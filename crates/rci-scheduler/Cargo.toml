@@ -8,7 +8,9 @@ description = "Worker pools, affinity and scheduling."
 
 [dependencies]
 crossbeam-channel.workspace = true
+libc.workspace = true
 parking_lot.workspace = true
+rci-hardware.workspace = true
 
 [lints]
 workspace = true

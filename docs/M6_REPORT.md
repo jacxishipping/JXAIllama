@@ -116,7 +116,7 @@ speed: 32 and 128 tokens are at parity, 512 is ~10%
 slower, within cross-VM run-to-run noise (the M5 re-run
 measured 14.59 there).
 
-## Slice 2 — Admission, metrics, preload (in progress)
+## Slice 2 — Admission, metrics, preload (done, committed 2026-12-05 as 1a25d57, pushed as snapshot 1c7899da)
 
 - Session admission (`crates/rci-memory/src/admission.rs`):
   `SessionEstimate` (`kv_bytes`, `activation_bytes`,
@@ -238,8 +238,11 @@ measured 14.59 there).
   relax the 256 MiB margin, admit on the actual largest
   prefill instead of max_seq, use a smaller max_seq_len
   in the AArch64 model tests, or accept that AArch64
-  model tests need a bigger host. Slice 2 commit/push
-  still gated on this.
+  model tests need a bigger host. The decision is still
+  open (2026-12-05); it gates a clean AArch64 result,
+  not the push — Slice 2 was committed locally as
+  1a25d57 and pushed to GitHub as snapshot 1c7899da on
+  2026-12-05, verified back from GitHub.
 
 ### Slice 2 measurements (2026-12-04, fresh VM after replacement)
 
@@ -279,3 +282,113 @@ Conclusions, honestly stated:
 - **Slice 1 speed, answered here too**: the no-preload
   numbers above (36.73 / 22.18 / 12.70) are the clean
   post-Slice-1 prefill figures; see the Slice 1 section.
+
+## Slice 3 — Worker affinity + topology + NUMA (done, 2026-12-05)
+
+- `WorkerPool::with_affinity(num_threads, cores)`
+  (`crates/rci-scheduler/src/pool.rs`): worker `i` is
+  pinned to `cores[i % cores.len()]` via
+  `sched_setaffinity` (Linux), called inside the worker
+  before it runs any job. The constructor waits for
+  every worker to confirm its pin — a pool is never
+  created with a worker the OS refused to pin, and a
+  worker whose pin fails exits without running jobs.
+  Failure is a typed error, never a silent no-op: new
+  `PoolError` variants `InvalidAffinity` (empty core
+  list / node with no CPUs) and `AffinityFailed`
+  (invalid core or refused pin). A core at or above
+  `CPU_SETSIZE` (1024) is rejected before spawning,
+  since `CPU_SET` would write out of bounds.
+- `WorkerPool::with_numa_node(num_threads, node)`:
+  pins workers round-robin over one NUMA node's cores
+  (from `rci_hardware::NumaNode`; rci-scheduler now
+  depends on rci-hardware — no cycle, hardware is a
+  leaf). Memory allocation stays on the default node:
+  this binds threads only, it never calls `mbind`,
+  because there is no multi-node host to verify
+  placement against.
+- `WorkerPool::affinity()` reports the pinned cores,
+  or `None` for an unpinned pool (created with `new` /
+  `new_for_config`, whose behavior is unchanged).
+- New example `crates/rci-scheduler/examples/
+  affinity_report.rs`: prints the NUMA nodes from
+  `rci_hardware::discover`, builds a pool pinned to
+  node 0's cores, runs tasks reporting `sched_getcpu`,
+  and asserts every task ran on the node's cores.
+
+### Slice 3 verification (2026-12-05)
+
+- fmt / check / clippy (`-D warnings`) clean, host and
+  AArch64 targets. One clippy fix en route: `map_or`
+  in the spawn loop → `map(...).unwrap_or(true)`.
+- rci-scheduler: **18 tests pass, 0 fail** (was 11; +7
+  are the affinity/NUMA tests), x86-64 debug, stable
+  across repeated runs. **AArch64 qemu: 18 pass, 0
+  fail** — `sched_setaffinity` works under qemu-user,
+  so the pinning tests run there too.
+- Full workspace, release: **338 tests pass, 0 fail**
+  (was 331 at Slice 2; +7 are the Slice 3 tests).
+  Full workspace, debug: 318 pass, 20 fail — all 20
+  are the known Slice 2 admission failures in the
+  rci-model suite (`InsufficientMemory`, required
+  642,918,656, available ~490 MB during that run vs
+  the 613 MiB bound). The same 20 tests passed in the
+  release run minutes later, and a standalone debug
+  re-run of the model suite passed **33/33** — the
+  machine's `MemAvailable` had recovered to 5.8 GiB
+  by then. This is the same fluctuating-`MemAvailable`
+  race as under qemu, now observed on x86-64 too: the
+  fresh VM after a replacement runs with only ~480 MB
+  available (no large process; the gap is host-side,
+  not reclaimable from inside — `drop_caches` is
+  read-only and the cache is only ~500 MB). It is not
+  a Slice 3 regression: Slice 3 touched only
+  rci-scheduler, and the failing tests are all
+  `create_session` admission in rci-model. It does
+  strengthen the pending design decision (the
+  256-token AArch64 test scope, or relaxing the
+  bound) — the bound now bites on x86-64 as well when
+  the VM is freshly replaced.
+- Unsafe blocks: **43 (was 42)**. The one new block
+  is `pin_current_thread`'s `sched_setaffinity` call;
+  it carries its safety case in a comment at the
+  block and is inventoried as item 8 in
+  `docs/UNSAFE_POLICY.md` (count updated 42 → 43).
+- One test bug of Dash's, found and fixed: the first
+  version of `pool_with_affinity_pins_workers_to_cores`
+  asserted the observed CPU set equals the pinned
+  set after a flood of 200 tiny tasks — it passed
+  alone but failed in the full run, because one
+  worker can drain the whole queue before the other
+  runs. Exact per-core coverage is now proven with
+  two slow (100 ms) tasks submitted back-to-back
+  (the first occupies one worker, so the second must
+  run on the other); the 200-task flood asserts only
+  the subset property, which pinning guarantees.
+
+### Slice 3 single-node verification (2026-12-05, affinity_report)
+
+- 1 NUMA node, cpus [0, 1, 2, 3], 8,319,602,688 bytes.
+  Pool pinned to [0, 1, 2, 3]; tasks ran on CPUs {0, 1};
+  "placement verified: every task ran on node 0's
+  cores". The outcome on this VM is "single node, no
+  placement", verified from the hardware report. The
+  roadmap's multi-node NUMA verification cannot run
+  here and is not claimed.
+
+### Slice 3 verification saga (environmental, not code)
+
+- The VM was replaced twice during Slice 3
+  verification. The first full sweep died mid-run at
+  25 suites / 123 passed / 0 failed; the replacement
+  took the cross toolchain with it, and the OS-intent
+  replay was still holding the apt lock, so the
+  reinstall retried until the lock cleared.
+- The reinstall itself needed a fix: `gcc-aarch64-
+  linux-gnu` + `qemu-user` alone left the linker
+  without `Scrt1.o` / `crti.o` (`libc6-dev-arm64-cross`
+  was not installed — the first qemu scheduler run
+  failed at link time). Installing
+  `libc6-dev-arm64-cross` explicitly fixed it; future
+  reinstalls after a VM replacement must include all
+  three packages.

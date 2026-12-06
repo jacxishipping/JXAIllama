@@ -7,8 +7,14 @@
 //!
 //! Queue depth is unbounded in M1: jobs are accepted as fast as the
 //! caller submits them. Bounded-queue admission control is M6 work.
-//! Thread affinity / NUMA placement is also out of scope for M1
-//! (M6); workers are plain OS threads with no affinity set.
+//!
+//! Thread affinity is M6 Slice 3: [`WorkerPool::with_affinity`]
+//! pins each worker to one core via `sched_setaffinity` (Linux),
+//! and [`WorkerPool::with_numa_node`] pins workers to one NUMA
+//! node's cores. A pool created with [`WorkerPool::new`] is
+//! unpinned. Memory allocation stays on the default node — no
+//! `mbind` — because there is no multi-node host to verify
+//! placement against.
 //!
 //! Shutdown: dropping the pool closes the job channel, so workers
 //! drain the jobs already queued and then exit; [`WorkerPool::drop`]
@@ -29,9 +35,11 @@
 use std::error::Error;
 use std::fmt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
 
 use crossbeam_channel::{Receiver, Sender, unbounded};
+use rci_hardware::NumaNode;
 
 /// A unit of work for the pool. Every job is a closure that reports
 /// its own outcome; the wrapper closures built by [`WorkerPool`]
@@ -53,6 +61,15 @@ pub enum PoolError {
     /// still waits for every other task in the batch to finish
     /// before returning this error, and the pool remains usable.
     TaskPanicked,
+    /// The core list for [`WorkerPool::with_affinity`] was empty,
+    /// or the NUMA node passed to [`WorkerPool::with_numa_node`]
+    /// has no CPUs.
+    InvalidAffinity,
+    /// Setting a worker's CPU affinity failed (the OS refused
+    /// `sched_setaffinity`, e.g. an invalid core, or pinning is
+    /// unavailable on this OS). No worker runs unpinned: the pool
+    /// is not created.
+    AffinityFailed,
     /// The pool was shut down while work was in flight. This
     /// cannot happen through the public API — [`WorkerPool::run_all`]
     /// and [`WorkerPool::submit`] borrow the pool, so `Drop`
@@ -66,6 +83,8 @@ impl fmt::Display for PoolError {
         match self {
             Self::ZeroThreads => write!(f, "worker pool thread count must be at least 1"),
             Self::SpawnFailed => write!(f, "failed to spawn a worker thread"),
+            Self::InvalidAffinity => write!(f, "affinity core list must not be empty"),
+            Self::AffinityFailed => write!(f, "failed to pin a worker thread to its core"),
             Self::TaskPanicked => write!(f, "a pooled task panicked on its worker thread"),
             Self::Shutdown => write!(f, "worker pool shut down while work was in flight"),
         }
@@ -83,6 +102,12 @@ impl Error for PoolError {}
 /// this crate deliberately has no `rci-core` dependency, so the
 /// resolution is re-implemented here and kept in sync by test).
 ///
+/// For pinned workers use [`WorkerPool::with_affinity`] (pin each
+/// worker to one core) or [`WorkerPool::with_numa_node`] (pin
+/// workers to one NUMA node's cores). [`WorkerPool::affinity`]
+/// reports the cores a pool was pinned to, or `None` for an
+/// unpinned pool.
+///
 /// # Example
 ///
 /// ```
@@ -98,10 +123,14 @@ pub struct WorkerPool {
     sender: Option<Sender<Job>>,
     workers: Vec<JoinHandle<()>>,
     num_threads: usize,
+    affinity: Option<Vec<usize>>,
 }
 
 impl WorkerPool {
     /// Create a pool with exactly `num_threads` workers.
+    ///
+    /// Workers are unpinned: the OS may run them on any core.
+    /// Use [`Self::with_affinity`] for pinned workers.
     ///
     /// # Errors
     ///
@@ -109,17 +138,97 @@ impl WorkerPool {
     /// [`PoolError::SpawnFailed`] when the OS refuses to spawn a
     /// worker thread.
     pub fn new(num_threads: usize) -> Result<Self, PoolError> {
+        Self::spawn(num_threads, None)
+    }
+
+    /// Create a pool with exactly `num_threads` workers, each
+    /// pinned to one core.
+    ///
+    /// Worker `i` is pinned to `cores[i % cores.len()]`, so a
+    /// core list shorter than the thread count is shared
+    /// round-robin and a longer list is truncated to the first
+    /// `num_threads` entries. Pinning happens inside each worker
+    /// before it runs any job, and the constructor waits for every
+    /// worker to confirm its pin — a pool is never created with a
+    /// worker the OS refused to pin.
+    ///
+    /// # Errors
+    ///
+    /// [`PoolError::ZeroThreads`] when `num_threads` is 0,
+    /// [`PoolError::InvalidAffinity`] when `cores` is empty,
+    /// [`PoolError::AffinityFailed`] when a core is outside the
+    /// OS CPU set or the OS refuses the pin,
+    /// [`PoolError::SpawnFailed`] when the OS refuses to spawn a
+    /// worker thread.
+    pub fn with_affinity(num_threads: usize, cores: &[usize]) -> Result<Self, PoolError> {
+        if cores.is_empty() {
+            return Err(PoolError::InvalidAffinity);
+        }
+        // `libc::CPU_SET` writes into a fixed-size set; a core at
+        // or above `CPU_SETSIZE` would write out of bounds, so
+        // reject it before spawning rather than letting a worker
+        // discover it.
+        if cores.iter().any(|&core| core >= cpu_set_size()) {
+            return Err(PoolError::AffinityFailed);
+        }
+        Self::spawn(num_threads, Some(cores))
+    }
+
+    /// Create a pool with exactly `num_threads` workers, each
+    /// pinned to one core of the given NUMA node.
+    ///
+    /// Worker `i` is pinned to `node.cpus[i % node.cpus.len()]`
+    /// (see [`Self::with_affinity`]). Memory allocation stays on
+    /// the default node — this binds threads only, it never calls
+    /// `mbind`, because there is no multi-node host to verify
+    /// placement against.
+    ///
+    /// # Errors
+    ///
+    /// [`PoolError::ZeroThreads`] when `num_threads` is 0,
+    /// [`PoolError::InvalidAffinity`] when the node has no CPUs,
+    /// [`PoolError::AffinityFailed`] when the OS refuses a pin,
+    /// [`PoolError::SpawnFailed`] when the OS refuses to spawn a
+    /// worker thread.
+    pub fn with_numa_node(num_threads: usize, node: &NumaNode) -> Result<Self, PoolError> {
+        if node.cpus.is_empty() {
+            return Err(PoolError::InvalidAffinity);
+        }
+        let cores: Vec<usize> = node.cpus.iter().map(|&cpu| cpu as usize).collect();
+        Self::with_affinity(num_threads, &cores)
+    }
+
+    /// Shared spawn path for [`Self::new`] and
+    /// [`Self::with_affinity`]. `cores` is `None` for an unpinned
+    /// pool; otherwise each worker pins itself before running any
+    /// job and reports the result, and the constructor returns
+    /// [`PoolError::AffinityFailed`] if any pin fails.
+    fn spawn(num_threads: usize, cores: Option<&[usize]>) -> Result<Self, PoolError> {
         if num_threads == 0 {
             return Err(PoolError::ZeroThreads);
         }
         let (sender, receiver) = unbounded::<Job>();
+        let (ack_tx, ack_rx) = mpsc::channel::<bool>();
         let mut workers = Vec::with_capacity(num_threads);
         for index in 0..num_threads {
             let worker_rx = receiver.clone();
+            let core = cores.map(|list| list[index % list.len()]);
+            let ack = ack_tx.clone();
             match thread::Builder::new()
                 .name(format!("rci-worker-{index}"))
-                .spawn(move || worker_loop(worker_rx))
-            {
+                .spawn(move || {
+                    let pinned = core.map(pin_current_thread).unwrap_or(true);
+                    // The constructor waits for every ack, so a
+                    // failed send here cannot happen; ignore it
+                    // rather than panicking inside a worker.
+                    let _ = ack.send(pinned);
+                    if pinned {
+                        worker_loop(worker_rx);
+                    }
+                    // A worker whose pin failed exits without
+                    // running jobs: a pool is never created with a
+                    // worker the OS refused to pin.
+                }) {
                 Ok(handle) => workers.push(handle),
                 Err(_) => {
                     // Tear down the workers already spawned before
@@ -127,6 +236,7 @@ impl WorkerPool {
                     // lets them drain and exit, then join them.
                     drop(sender);
                     drop(receiver);
+                    drop(ack_tx);
                     for worker in workers {
                         let _ = worker.join();
                     }
@@ -138,10 +248,27 @@ impl WorkerPool {
         // the remaining clones, so the channel closes exactly when
         // the pool's sender is dropped in `Drop`.
         drop(receiver);
+        drop(ack_tx);
+        // Every worker pins itself before running any job, so a
+        // failed pin is reported here, before any job is ever
+        // submitted. No job can run unpinned.
+        for _ in 0..num_threads {
+            match ack_rx.recv() {
+                Ok(true) => {}
+                _ => {
+                    drop(sender);
+                    for worker in workers {
+                        let _ = worker.join();
+                    }
+                    return Err(PoolError::AffinityFailed);
+                }
+            }
+        }
         Ok(Self {
             sender: Some(sender),
             workers,
             num_threads,
+            affinity: cores.map(<[usize]>::to_vec),
         })
     }
 
@@ -174,6 +301,14 @@ impl WorkerPool {
     #[must_use]
     pub fn num_threads(&self) -> usize {
         self.num_threads
+    }
+
+    /// The cores this pool's workers were pinned to, in worker
+    /// order, or `None` for an unpinned pool (created with
+    /// [`Self::new`] or [`Self::new_for_config`]).
+    #[must_use]
+    pub fn affinity(&self) -> Option<&[usize]> {
+        self.affinity.as_deref()
     }
 
     /// Run all `tasks` on the pool and return their results in
@@ -283,4 +418,45 @@ fn worker_loop(receiver: Receiver<Job>) {
     while let Ok(job) = receiver.recv() {
         let _ = catch_unwind(AssertUnwindSafe(job));
     }
+}
+
+/// Pin the calling thread to one CPU. Linux only: the engine
+/// targets Linux, so on any other OS pinning is unavailable and
+/// this returns `false` rather than pretending it worked.
+#[cfg(target_os = "linux")]
+fn pin_current_thread(core: usize) -> bool {
+    // SAFETY (see docs/UNSAFE_POLICY.md, item 8): `set` is a
+    // stack-local `cpu_set_t`, so `&set` is a valid, aligned
+    // pointer for the whole call and nothing else aliases it.
+    // `core` was validated `< CPU_SETSIZE` by
+    // `WorkerPool::with_affinity` before any worker was spawned,
+    // so `CPU_SET` cannot write out of bounds. No optional
+    // instruction is involved — this is a plain syscall — and
+    // `sched_setaffinity(0, ...)` affects only the calling
+    // thread, which is the worker pinning itself.
+    unsafe {
+        let mut set: libc::cpu_set_t = std::mem::zeroed();
+        libc::CPU_ZERO(&mut set);
+        libc::CPU_SET(core, &mut set);
+        libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set) == 0
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn pin_current_thread(_core: usize) -> bool {
+    false
+}
+
+/// The size of the OS CPU set, for validating a core before
+/// `libc::CPU_SET` writes into it. Off Linux there is no set to
+/// write into, so validation never triggers and the pin itself
+/// reports the failure.
+#[cfg(target_os = "linux")]
+fn cpu_set_size() -> usize {
+    libc::CPU_SETSIZE as usize
+}
+
+#[cfg(not(target_os = "linux"))]
+fn cpu_set_size() -> usize {
+    usize::MAX
 }
