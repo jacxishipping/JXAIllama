@@ -7,7 +7,7 @@ on:
 jobs:
   linux-x86_64:
     name: Linux x86-64 (check, fmt, clippy, test)
-    runs-on: ubuntu-24.04
+    runs-on: runcloud-standard-4
     steps:
       - uses: actions/checkout@v4
       - name: Install Rust toolchain
@@ -22,7 +22,7 @@ jobs:
 
   linux-aarch64-cross:
     name: Linux AArch64 cross-check (buildability only)
-    runs-on: ubuntu-24.04
+    runs-on: runcloud-standard-4
     steps:
       - uses: actions/checkout@v4
       - name: Install Rust toolchain
